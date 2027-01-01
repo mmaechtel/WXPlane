@@ -116,6 +116,7 @@ bool loadConfig(const std::string& path, Config& c) {
         else if (k == "storm_coverage_max") c.stormCoverageMax = d < 0.5 ? 0.5 : (d > 1 ? 1 : d);
         else if (k == "first_load_immediate") c.firstLoadImmediate = toBool(v);
         else if (k == "kept_airports_max") c.keptAirportsMax = (int)(d < 0 ? 0 : (d > 5000 ? 5000 : d));
+        else if (k == "weather_batch") c.weatherBatch = toBool(v);
         else if (k == "apply_frame_ms") c.applyFrameMs = d < 0 ? 0 : (d > 100 ? 100 : d);
         else if (k == "apply_per_tick") c.applyPerTick = (int)(d < 1 ? 1 : (d > 1000 ? 1000 : d));
         else if (k == "fill_gaps") c.fillGaps = toBool(v);
@@ -258,6 +259,7 @@ bool saveConfig(const std::string& path, const Config& c) {
       << "tropo_smooth = " << (c.tropoSmooth ? 1 : 0) << "\n"
       << "deck_shape = " << (c.deckShape ? 1 : 0) << "\n"
       << "frame_check = " << (c.frameCheck ? 1 : 0) << "\n"
+      << "weather_batch = " << (c.weatherBatch ? 1 : 0) << "\n"
       << "use_aloft = " << (c.useAloft ? 1 : 0) << "\n"
       << "update_minutes = " << c.updateMinutes << "\n"
       << "search_nm = " << c.searchNm << "\n"
