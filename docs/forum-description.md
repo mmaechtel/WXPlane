@@ -16,7 +16,8 @@ Free. No accounts and no API keys. Windows, macOS and Linux.
 
 ## New in 5.1.15
 
-- **Steady altitude over the ocean:** fixes altitude jumps near lone island airports, and new weather now moves the altimeter slowly in flight instead of in steps.
+- **Steady altitude in cruise:** fixes altitude swings of 200–300 ft that could start partway through a longer flight, and altitude jumps near lone island airports, deep lows and after a failed download. New weather now moves the altimeter slowly in flight instead of in steps.
+- **Right altimeter in tropical cyclones:** a correct report from an airport inside one is no longer mistaken for a bad one.
 - **Clouds and visibility closer to the report:** cloud layers and visibility from some automatic stations were being missed, and a reported ceiling could be lost when there was fog or high cloud nearby.
 - **No more missing airports:** in areas with many frequently reporting stations, some airports could be left out, even the one you were at. The nearest airports are now always included.
 - **Snow on the ground:** old snow now shows, from the weather models' snow depth. WXPlane leaves the snow alone while X-Plane's real weather is on or another snow add-on is running.

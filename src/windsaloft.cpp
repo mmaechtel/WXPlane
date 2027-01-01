@@ -141,7 +141,30 @@ std::string openMeteoUrl(const std::vector<std::pair<double, double>>& pts, cons
     }
     if (highCloud) vars += ",cloud_cover_high";   // high cloud (cirrus): METARs from automatic stations cannot see above 12,000 ft
     return "https://api.open-meteo.com/v1/gfs?latitude=" + la + "&longitude=" + lo + "&hourly=" + vars +
-           "&wind_speed_unit=kn&forecast_hours=2&timeformat=unixtime";
+           "&wind_speed_unit=kn&forecast_hours=3&timeformat=unixtime";
+}
+
+// One hourly value of the answer at `now`. 5.1.15: pressure, temperatures, heights and winds are taken between the two hours around it. The
+// nearest hour alone (before, and still for cloud, weather, rain and visibility) moved a low the aircraft passed in hourly jumps: the sea-level
+// pressure by 13 hPa at once beside a fast, deep one (simulated San Francisco - Tokyo, 2027-01-01).
+static bool hourlyValue(const Json& h, const Json* tm, size_t idx, long long now, const std::string& name, double& v) {
+    const Json* a = h.get(name);
+    if (!a || a->type != Json::Arr || idx >= a->arr.size() || a->arr[idx].type != Json::Num) return false;
+    v = a->arr[idx].num;
+    const auto starts = [&](const char* p) { return name.rfind(p, 0) == 0; };
+    const bool dir = starts("wind_direction");
+    if (!dir && !starts("pressure_msl") && !starts("temperature") && !starts("dew_point") && !starts("geopotential") && !starts("wind_speed") && !starts("wind_gusts")) return true;
+    if (!tm || tm->type != Json::Arr) return true;
+    for (size_t k = 0; k + 1 < tm->arr.size() && k + 1 < a->arr.size(); ++k) {
+        const double t0 = tm->arr[k].asNum(0), t1 = tm->arr[k + 1].asNum(0), t = (double)now;
+        if (!(t1 > t0) || t < t0 || t > t1 || a->arr[k].type != Json::Num || a->arr[k + 1].type != Json::Num) continue;
+        const double f = (t - t0) / (t1 - t0), x = a->arr[k].num;
+        double d = a->arr[k + 1].num - x;
+        if (dir) { d = std::fmod(d + 540.0, 360.0) - 180.0; v = std::fmod(x + f * d + 360.0, 360.0); }
+        else v = x + f * d;
+        break;
+    }
+    return true;
 }
 
 std::vector<AloftStation> parseOpenMeteo(const std::string& body, const std::vector<std::pair<double, double>>& pts,
@@ -164,11 +187,7 @@ std::vector<AloftStation> parseOpenMeteo(const std::string& body, const std::vec
             double best = 1e18;
             for (size_t k = 0; k < tm->arr.size(); ++k) { const double d = std::fabs(tm->arr[k].asNum(0) - (double)now); if (d < best) { best = d; idx = k; } }
         }
-        auto val = [&](const std::string& name, double& v) {
-            const Json* a = h->get(name);
-            if (!a || a->type != Json::Arr || idx >= a->arr.size() || a->arr[idx].type != Json::Num) return false;
-            v = a->arr[idx].num; return true;
-        };
+        auto val = [&](const std::string& name, double& v) { return hourlyValue(*h, tm, idx, now, name, v); };
         AloftStation st;
         char b[24];
         std::snprintf(b, sizeof b, "GFS%zu", i);
@@ -211,7 +230,7 @@ std::string openMeteoCloudUrl(const std::vector<std::pair<double, double>>& pts)
     for (int l : modelCloudLevels()) vars += (vars.empty() ? "" : ",") + std::string("cloud_cover_") + std::to_string(l) + "hPa,geopotential_height_" + std::to_string(l) + "hPa";
     vars += ",temperature_2m,dew_point_2m,pressure_msl,wind_speed_10m,wind_direction_10m,wind_gusts_10m,visibility,precipitation,snowfall,weather_code";
     return "https://api.open-meteo.com/v1/gfs?latitude=" + la + "&longitude=" + lo + "&hourly=" + vars +
-           "&wind_speed_unit=kn&forecast_hours=2&timeformat=unixtime";
+           "&wind_speed_unit=kn&forecast_hours=3&timeformat=unixtime";
 }
 
 std::vector<ModelPoint> parseOpenMeteoClouds(const std::string& body, const std::vector<std::pair<double, double>>& pts, long long now, std::string* err) {
@@ -233,11 +252,7 @@ std::vector<ModelPoint> parseOpenMeteoClouds(const std::string& body, const std:
             double best = 1e18;
             for (size_t k = 0; k < tm->arr.size(); ++k) { const double d = std::fabs(tm->arr[k].asNum(0) - (double)now); if (d < best) { best = d; idx = k; } }
         }
-        auto val = [&](const std::string& name, double& v) {
-            const Json* a = h->get(name);
-            if (!a || a->type != Json::Arr || idx >= a->arr.size() || a->arr[idx].type != Json::Num) return false;
-            v = a->arr[idx].num; return true;
-        };
+        auto val = [&](const std::string& name, double& v) { return hourlyValue(*h, tm, idx, now, name, v); };
         ModelPoint p;
         p.lat = pts[i].first; p.lon = pts[i].second;
         { const Json* e = locs[i]->get("elevation"); if (e && e->type == Json::Num) p.elevM = e->num; }

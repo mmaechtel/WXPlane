@@ -415,7 +415,7 @@ int main() {
         const char* om = R"([{"latitude":45.04393,"longitude":-35.039062,"elevation":0.0,"hourly":{"time":[1794283200,1794286800],"cloud_cover_1000hPa":[5,5],"geopotential_height_1000hPa":[53.00,52.00],"cloud_cover_925hPa":[92,98],"geopotential_height_925hPa":[705.00,704.00],"cloud_cover_850hPa":[8,40],"geopotential_height_850hPa":[1403.00,1403.00],"cloud_cover_700hPa":[0,0],"geopotential_height_700hPa":[2971.00,2972.00],"cloud_cover_600hPa":[0,0],"geopotential_height_600hPa":[4190.00,4191.00],"cloud_cover_500hPa":[0,0],"geopotential_height_500hPa":[5589.00,5589.00],"cloud_cover_400hPa":[0,0],"geopotential_height_400hPa":[7222.22,7223.46],"cloud_cover_300hPa":[0,0],"geopotential_height_300hPa":[9214.52,9214.52],"cloud_cover_250hPa":[0,0],"geopotential_height_250hPa":[10419.05,10417.14],"cloud_cover_200hPa":[0,0],"geopotential_height_200hPa":[11853.49,11848.84],"cloud_cover_150hPa":[0,0],"geopotential_height_150hPa":[13692.54,13686.57],"temperature_2m":[14.6,14.5],"dew_point_2m":[12.8,12.9],"pressure_msl":[1006.3,1006.2],"wind_speed_10m":[18.2,18.3],"wind_direction_10m":[340,345],"wind_gusts_10m":[20.2,20.0],"visibility":[24140.00,24140.00],"precipitation":[0.10,0.10],"snowfall":[0.00,0.00],"weather_code":[51,51]}},{"latitude":45.981125,"longitude":-35.039062,"elevation":0.0,"location_id":1,"hourly":{"time":[1794283200,1794286800],"cloud_cover_1000hPa":[5,4],"geopotential_height_1000hPa":[52.00,53.00],"cloud_cover_925hPa":[54,27],"geopotential_height_925hPa":[703.00,703.00],"cloud_cover_850hPa":[8,4],"geopotential_height_850hPa":[1401.00,1401.00],"cloud_cover_700hPa":[0,0],"geopotential_height_700hPa":[2971.00,2971.00],"temperature_2m":[13.7,13.6],"dew_point_2m":[12.2,11.9],"pressure_msl":[1006.2,1006.3],"wind_speed_10m":[16.7,17.4],"wind_direction_10m":[351,350],"wind_gusts_10m":[19.2,19.0],"visibility":[24140.00,24140.00],"precipitation":[0.00,0.00],"snowfall":[0.00,0.00],"weather_code":[3,3]}}])";
         std::vector<std::pair<double, double>> pts = {{45, -35}, {46, -35}};
         std::string err;
-        auto mp = parseOpenMeteoClouds(om, pts, 1794283300, &err);
+        auto mp = parseOpenMeteoClouds(om, pts, 1794283200, &err);   // on the hour: its own values
         CHECK(mp.size() == 2 && mp[0].sfc && mp[0].cloudLevels.size() == 11 && mp[1].cloudLevels.size() == 4);
         if (mp.size() == 2) {
             CHECK(mp[0].lat == 45 && mp[0].lon == -35);   // the requested node, not the model's snapped cell
@@ -1171,10 +1171,23 @@ int main() {
                 "\"wind_speed_250hPa\":[90,95],\"wind_direction_250hPa\":[270,275],\"temperature_250hPa\":[-50,-51],\"geopotential_height_250hPa\":[10400,10400],"
                 "\"wind_speed_100hPa\":[30,35],\"wind_direction_100hPa\":[90,95],\"temperature_100hPa\":[-60,-61],\"geopotential_height_100hPa\":[16600,16600]}}]";
             std::string perr;
-            auto m = parseOpenMeteo(body, pts, lv, 4500, &perr);          // the second hour is the closer one
+            auto m = parseOpenMeteo(body, pts, lv, 4600, &perr);          // the second hour
             CHECK(m.size() == 1 && m[0].model && m[0].located && m[0].levels.size() == 3);
             CHECK(std::fabs(m[0].levels[0].altFt - 5600 / 0.3048) < 1 && std::fabs(m[0].levels[0].speedKt - 50) < 0.01 && m[0].levels[2].tempC == -61);
             std::string e2; CHECK(parseOpenMeteo("{\"error\":true,\"reason\":\"bad\"}", pts, lv, 0, &e2).empty() && e2.find("bad") != std::string::npos);
+            {   // 5.1.15: between the two hours in proportion; the direction the short way round; past the last hour the last one
+                auto h = parseOpenMeteo(body, pts, lv, 2800, &perr);
+                CHECK(h.size() == 1 && std::fabs(h[0].levels[0].speedKt - 45) < 0.01 && std::fabs(h[0].levels[0].tempC + 20.5) < 0.01 && std::fabs(h[0].levels[0].dirDeg - 275) < 0.01);
+                std::string b3 = body; b3.replace(b3.find("[270,280]"), 9, "[350,10]");
+                auto w = parseOpenMeteo(b3, pts, lv, 1900, &perr), z = parseOpenMeteo(body, pts, lv, 90000, &perr);
+                CHECK(w.size() == 1 && std::fabs(w[0].levels[0].dirDeg - 355) < 0.01);
+                CHECK(z.size() == 1 && std::fabs(z[0].levels[0].speedKt - 50) < 0.01);
+                const std::string cl = "[{\"latitude\":38.0,\"longitude\":-98.0,\"hourly\":{\"time\":[1000,4600,8200],\"temperature_2m\":[10,12,14],\"dew_point_2m\":[5,5,5],"
+                    "\"pressure_msl\":[1010,1000,980],\"wind_speed_10m\":[10,10,10],\"wind_direction_10m\":[90,90,90],\"weather_code\":[1,61,2],\"cloud_cover_850hPa\":[10,90,50]}}]";
+                auto c = parseOpenMeteoClouds(cl, pts, 6400, &perr), c2 = parseOpenMeteoClouds(cl, pts, 4700, &perr);
+                CHECK(c.size() == 1 && c[0].sfc && std::fabs(c[0].mslHpa - 990) < 0.01);
+                CHECK(c2.size() == 1 && c2[0].weatherCode == 61 && c2[0].cloudLevels.size() == 1 && c2[0].cloudLevels[0].second == 0.9);   // the nearest hour's, not a mix
+            }
             {   // high cloud cover comes along (and the URL can leave it out)
                 CHECK(url.find("cloud_cover_high") != std::string::npos && openMeteoUrl(pts, lv, false).find("cloud_cover_high") == std::string::npos);
                 std::string b2 = body; b2.insert(b2.find("\"wind_speed_500hPa\""), "\"cloud_cover_high\":[10,60],");

@@ -360,6 +360,7 @@ struct Rec {
     bool kept = false;        // an airport that left range, left in place with its surroundings' weather (see applyResult)
     std::string bumpOf;       // a rough-top record: the key of the deck record it sits on (it follows that record's final layers)
     std::string holdOf;       // a rain record over an airport: it keeps that airport's layers as sent (no cloud smoothing, like the airport)
+    float slShift = 0;        // Pa: how far its pressure is still held back from the new weather's (shiftRecords)
     bool rainCloud = false;   // an airport record that took the radar's rain cloud (stormCloudsAtStations): its layers overlap on purpose
 };
 std::map<std::string, Rec> g_recs; // what we have currently set in the sim, by station
@@ -447,7 +448,9 @@ float ownSeaLevelPa(const Rec& r) {   // from the record's own QNH, field elevat
 wx::PField g_slField;
 bool slFieldAt(double lat, double lon, double& out) { return g_slField.at(lat, lon, out); }
 std::string g_pressureNote;   // stations left out of the pressure field this update (logged when it changes)
+bool inFlight();
 void smoothPressure(std::vector<Todo>& todo, const std::vector<wx::Station>& stations, const std::vector<wx::MslPoint>& model) {
+    const wx::PField held = g_slField;   // the field of the last update
     g_slField.q.clear();
     g_slField.anchorNm = g_cfg.smoothPressure ? std::max(0.0, g_cfg.pressureAnchorNm) : 0.0;
     g_pressureNote.clear();
@@ -457,7 +460,7 @@ void smoothPressure(std::vector<Todo>& todo, const std::vector<wx::Station>& sta
     }
     std::map<std::string, const Todo*> stRec;   // each station's own record: its elevation and the temperatures it carries
     for (const auto& t : todo) if (!t.rec.icao.empty() && t.key == t.rec.icao) stRec[t.key] = &t;
-    struct Q { double lat, lon, hpa, sl; std::string id; double elev; };
+    struct Q { double lat, lon, hpa, sl; std::string id; double elev, windKt, x; };
     std::vector<Q> qs;
     for (const auto& s : stations) {
         if (!(s.report.hasAltim && s.report.altimHpa > 850 && s.report.altimHpa < 1090)) continue;
@@ -465,26 +468,11 @@ void smoothPressure(std::vector<Todo>& todo, const std::vector<wx::Station>& sta
         auto it = stRec.find(s.icao);
         const double elev = it != stRec.end() ? it->second->rec.elev : 0.0;
         if (g_cfg.qnhTempCorrect && it != stRec.end()) sl = wx::seaLevelHpaForQnh(s.report.altimHpa, it->second->rec.elev, recColumn(it->second->rec.info, it->second->rec.elev));
-        qs.push_back({s.lat, s.lon, s.report.altimHpa, sl, s.icao, elev});
+        qs.push_back({s.lat, s.lon, s.report.altimHpa, sl, s.icao, elev, s.report.hasWind ? s.report.windKt : 0.0, 0.0});
     }
-    // 5.1.15: over the sea, where no airport is within 60 nm, the global model's sea-level pressure counts like a report. With one island in
-    // reach the field had a single pressure or none (see Fetcher::fetch).
-    // They fill in only: they have no say in whether a report is left out below (a deep low the model has too shallow).
-    // The model points that stand in for reports (GFS stations) are such points too: put behind the airports' reports.
+    // The model points that stand in for reports (GFS stations) have no say in whether a report is left out below (a deep low the model has
+    // too shallow): put behind the airports' reports.
     const size_t reports = (size_t)(std::stable_partition(qs.begin(), qs.end(), [](const Q& q) { return q.id.compare(0, 3, "GFS") != 0; }) - qs.begin());
-    const size_t placed = qs.size();
-    {
-        for (const auto& m : model) {
-            if (m.elevM > 10.0) continue;
-            bool covered = false;
-            for (size_t i = 0; i < placed && !covered; ++i) covered = wx::distNm(qs[i].lat, qs[i].lon, m.lat, m.lon) < (i < reports ? 60.0 : 5.0);
-            if (!covered) qs.push_back({m.lat, m.lon, m.hpa, m.hpa, "", 0.0});
-        }
-    }
-    if (qs.size() < 2) {
-        for (auto& t : todo) t.rec.info.pressure_sl = ownSeaLevelPa(t.rec);
-        return;
-    }
     // outliers against the median of the stations within 100 nm, for the QNHs and for the sea-level pressures
     std::vector<unsigned char> keep(qs.size(), 1), keepSl(qs.size(), 1);
     for (size_t i = 0; i < reports; ++i) {
@@ -495,39 +483,95 @@ void smoothPressure(std::vector<Todo>& todo, const std::vector<wx::Station>& sta
         if (around.size() >= 3 && std::fabs(qs[i].hpa - around[around.size() / 2]) > 4.0) keep[i] = 0;
         if (aroundSl.size() >= 3 && std::fabs(qs[i].sl - aroundSl[aroundSl.size() / 2]) > 4.0) keepSl[i] = 0;
     }
+    // the model's lowest and highest pressure at its points around a place; false without any
+    auto modelRange = [&](double lat, double lon, double nm, double& lo, double& hi) {
+        lo = 1e9; hi = -1e9;
+        for (const auto& m : model) if (wx::distNm(lat, lon, m.lat, m.lon) <= nm) { lo = std::min(lo, m.hpa); hi = std::max(hi, m.hpa); }
+        return hi >= lo;
+    };
+    // Where the model's own pressure changes by more than 6 hPa between its points around a place (a cyclone), the field may follow that much more
+    for (auto& q : qs) { double lo, hi; if (modelRange(q.lat, q.lon, 90.0, lo, hi)) q.x = std::max(0.0, hi - lo - 6.0); }
     // 5.1.9: where fewer than 3 airports lie within 100 nm (northern Canada, Alaska, islands) the check above cannot work, and one airport
     // with a wrong altimeter setting moved the whole field. There each station is checked against the global model's sea-level pressure
     // instead (inverse-distance from its 3x3 lattice), less the model's usual difference from the stations around (the median of all of them).
-    if (g_cfg.pressureModelCheck && model.size() >= 2 && reports >= 2) {
+    // 5.1.15: a lone island too. And a right report in a cyclone is not left out any more (Fiji in a simulated one: 979 hPa reported, 994
+    // sent, 400 ft on the altimeter; the mean of the 9 points does not know the low): it is compared with the range of the model's points
+    // around it, lower still where they differ much or where the airport has a gale, and it stands when an airport nearby says the same.
+    if (g_cfg.pressureModelCheck && model.size() >= 2 && (reports >= 2 || (reports == 1 && qs[0].elev <= 300.0))) {
         auto modelAt = [&](double lat, double lon) {
             double sw = 0, sv = 0;
             for (const auto& m : model) { const double d = wx::distNm(lat, lon, m.lat, m.lon); const double w = 1.0 / (d * d + 1.0); sw += w; sv += w * m.hpa; }
             return sv / sw;
         };
-        std::vector<double> mAt(qs.size()), diffs;
+        std::vector<double> mAt(reports), diffs, over(reports, 0.0);
         for (size_t i = 0; i < reports; ++i) { mAt[i] = modelAt(qs[i].lat, qs[i].lon); diffs.push_back(qs[i].sl - mAt[i]); }
         std::sort(diffs.begin(), diffs.end());
         const bool useBias = diffs.size() >= 3;
         const double bias = useBias ? diffs[diffs.size() / 2] : 0.0, lim = useBias ? 5.0 : 6.0;
-        for (size_t i = 0; i < reports; ++i) {
-            int nNear = 0;
-            for (size_t j = 0; j < reports; ++j) if (wx::distNm(qs[i].lat, qs[i].lon, qs[j].lat, qs[j].lon) <= 100.0) ++nNear;
-            if (nNear >= 3) continue;   // the neighbours decided
+        for (size_t i = 0; i < reports; ++i) {   // how far outside what the model allows (0: within)
+            double lo = mAt[i], hi = mAt[i], a, b;
+            if (!modelRange(qs[i].lat, qs[i].lon, 150.0, a, b)) continue;   // an airport far ahead: the model's points here say nothing about it
+            if (modelRange(qs[i].lat, qs[i].lon, 75.0, a, b)) { lo = std::min(lo, a); hi = std::max(hi, b); if (b - a > 6.0) lo -= b - a; }
+            if (qs[i].windKt >= 34.0) lo -= 25.0;
             // a high station's sea-level pressure depends on how it is brought down to sea level, and the model's way differs from ours
             // (cold air over high ground: several hPa): 3 hPa more allowed per 1000 m up
-            const double dev = qs[i].sl - mAt[i] - bias;
-            if (std::fabs(dev) <= lim + 0.003 * std::max(0.0, qs[i].elev)) continue;
+            const double tol = lim + 0.003 * std::max(0.0, qs[i].elev), v = qs[i].sl - bias;
+            over[i] = v < lo - tol ? v - (lo - tol) : v > hi + tol ? v - (hi + tol) : 0.0;
+        }
+        for (size_t i = 0; i < reports; ++i) {
+            if (over[i] == 0.0) continue;
+            int nNear = 0;
+            bool same = false;   // an airport nearby is off the model the same way
+            for (size_t j = 0; j < reports; ++j) {
+                const double d = wx::distNm(qs[i].lat, qs[i].lon, qs[j].lat, qs[j].lon);
+                if (d <= 100.0) ++nNear;
+                if (j != i && d <= 150.0 && over[j] * over[i] > 0 && std::fabs((qs[i].sl - mAt[i]) - (qs[j].sl - mAt[j])) <= 5.0) same = true;
+            }
+            if (nNear >= 3 || same) continue;   // the neighbours decided
             keep[i] = keepSl[i] = 0;
             char b[200];
             std::snprintf(b, sizeof b, "%s%s %.1f hPa (sea level) where the global model has %.1f", g_pressureNote.empty() ? "" : ", ", qs[i].id.c_str(), qs[i].sl, mAt[i] + bias);
             g_pressureNote += b;
         }
     }
+    // 5.1.15: over the sea, where no airport is within 60 nm, the global model's sea-level pressure counts like a report. With one island in
+    // reach the field had a single pressure or none (see Fetcher::fetch). They fill in only, around the reports that stand: one left out
+    // above leaves no hole.
+    {
+        const size_t placed = qs.size();
+        for (const auto& m : model) {
+            if (m.elevM > 10.0) continue;
+            bool covered = false;
+            for (size_t i = 0; i < placed && !covered; ++i) covered = (i >= reports || keepSl[i]) && wx::distNm(qs[i].lat, qs[i].lon, m.lat, m.lon) < (i < reports ? 60.0 : 5.0);
+            if (covered) continue;
+            double lo, hi;
+            qs.push_back({m.lat, m.lon, m.hpa, m.hpa, "", 0.0, 0.0, modelRange(m.lat, m.lon, 90.0, lo, hi) ? std::max(0.0, hi - lo - 6.0) : 0.0});
+            keep.push_back(1); keepSl.push_back(1);
+        }
+    }
+    const size_t standing = (size_t)std::count(keepSl.begin(), keepSl.end(), (unsigned char)1);
+    if (standing < 2) {
+        // 5.1.15: one pressure or none. An airport within 120 nm gives it all around; one farther off (the model's download failed for hours)
+        // says nothing about the pressure here, and the field of before stands - records on that airport's pressure and the base on the
+        // field before made the altimeter go back and forth.
+        const double aLat = g_drLat ? XPLMGetDatad(g_drLat) : 0, aLon = g_drLon ? XPLMGetDatad(g_drLon) : 0;
+        size_t one = qs.size();
+        for (size_t i = 0; i < qs.size(); ++i) if (keepSl[i]) one = i;
+        if (one < qs.size() && wx::distNm(aLat, aLon, qs[one].lat, qs[one].lon) <= 120.0) {
+            for (int k = 0; k < 2; ++k) g_slField.q.push_back({qs[one].lat, qs[one].lon, qs[one].sl, 0.0});   // the field needs two; the same one twice is level
+        } else if (inFlight()) g_slField = held;
+        for (auto& t : todo) {
+            double fs;
+            const bool area = t.rec.icao.empty() && t.rec.info.pressure_alt > 0 && slFieldAt(t.rec.lat, t.rec.lon, fs);
+            t.rec.info.pressure_sl = area ? (float)(std::round(fs * 10.0) * 10.0) : ownSeaLevelPa(t.rec);
+        }
+        return;
+    }
     wx::PField qnhField;
     qnhField.anchorNm = g_slField.anchorNm;
     for (size_t i = 0; i < qs.size(); ++i) {
-        if (keepSl[i]) g_slField.q.push_back({qs[i].lat, qs[i].lon, qs[i].sl, 0.0});
-        if (keep[i]) qnhField.q.push_back({qs[i].lat, qs[i].lon, qs[i].hpa, 0.0});
+        if (keepSl[i]) g_slField.q.push_back({qs[i].lat, qs[i].lon, qs[i].sl, 0.0, qs[i].x});
+        if (keep[i]) qnhField.q.push_back({qs[i].lat, qs[i].lon, qs[i].hpa, 0.0, qs[i].x});
     }
     g_slField.finish();
     qnhField.finish();
@@ -540,18 +584,20 @@ void smoothPressure(std::vector<Todo>& todo, const std::vector<wx::Station>& sta
         for (const auto& q : qs) if (q.id == t.key) { lat = q.lat; lon = q.lon; own = &q; break; }
         bool station = own != nullptr;
         if (!station) for (const auto& st : stations) if (st.icao == t.key) { lat = st.lat; lon = st.lon; station = true; break; }
-        // the pressure to send: the field's, a station's own within 2 hPa of it (so the altimeter at the field agrees with its report)
+        // the pressure to send: the field's, a station's own within 2 hPa of it (so the altimeter at the field agrees with its report);
+        // 5.1.15: more in a cyclone
+        const double off = 2.0 + (own && keepSl[(size_t)(own - qs.data())] ? own->x : 0.0);
         double fs;
         if (slFieldAt(lat, lon, fs)) {
             double sl = fs;
-            if (own) sl = fs + std::max(-2.0, std::min(2.0, own->sl - fs));
+            if (own) sl = fs + std::max(-off, std::min(off, own->sl - fs));
             else if (station) sl = fs + std::max(-2.0, std::min(2.0, ownSeaLevelPa(t.rec) / 100.0 - fs));
             in.pressure_sl = (float)(std::round(sl * 10.0) * 10.0);
         } else in.pressure_sl = ownSeaLevelPa(t.rec);
         double f;
         if (!field(lat, lon, f)) continue;
         double hpa = f;
-        if (station) hpa = f + std::max(-2.0, std::min(2.0, in.pressure_alt / 100.0 - f));
+        if (station) hpa = f + std::max(-off, std::min(off, in.pressure_alt / 100.0 - f));
         in.pressure_alt = (float)(std::round(hpa * 10.0) * 10.0);   // 0.1 hPa steps, in Pa
     }
 }
@@ -1338,6 +1384,45 @@ void sendRec(Todo& t) {
     t.rec.info.age = 0.0f;
     g_recs[t.key] = t.rec;
 }
+// 5.1.15: in flight the records' pressure moves to an update's in steps of 1 hPa per 20 s, like the base (baseSteady). X-Plane mixes the
+// two at cruise, and the records took the whole new field at once: beside deep lows and after an outage that moved the altimeter by several
+// hundred feet in a moment. An update goes out with the pressure the aircraft already had (g_recShift away from the new one, the same for every
+// record); then the records around the aircraft follow step by step, and the rest gets the new pressure when it is done.
+float g_recShift = 0;   // Pa
+static float g_slpWrote = 0.0f;     // the base sea-level pressure written last, this flight (0: none yet)
+void setShift(Rec& r, float shift) {
+    const float d = shift - r.slShift;
+    if (r.info.pressure_sl > 0) r.info.pressure_sl += d;
+    if (r.info.pressure_alt > 0) r.info.pressure_alt += d;
+    r.slShift = shift;
+}
+void shiftRecords() {   // every 20 s
+    if (g_recShift == 0.0f || g_pendingStartup || g_pendingReplace) return;
+    g_recShift = inFlight() ? wx::slpStep(1e5f + g_recShift, 1e5f, true) - 1e5f : 0.0f;
+    if (std::fabs(g_recShift) < 30.0f) g_recShift = 0.0f;
+    std::set<std::string> queued;
+    for (auto* v : {&g_pendingTodo, &g_heldLevel}) for (auto& t : *v) { setShift(t.rec, g_recShift); queued.insert(t.key); }
+    const double lat = g_drLat ? XPLMGetDatad(g_drLat) : 0, lon = g_drLon ? XPLMGetDatad(g_drLon) : 0;
+    std::vector<Todo> now, rest;
+    for (const auto& kv : g_recs) {
+        if (kv.second.slShift == g_recShift || queued.count(kv.first)) continue;
+        const bool close = std::fabs(kv.second.lat - lat) < 3.0 && wx::distNm(lat, lon, kv.second.lat, kv.second.lon) < kv.second.info.radius_nm + 5.0;
+        if (!close && g_recShift != 0.0f) continue;
+        Todo t{kv.first, kv.second};
+        setShift(t.rec, g_recShift);
+        (close ? now : rest).push_back(std::move(t));
+    }
+    if (!now.empty()) {
+        XPLMBeginWeatherUpdate();
+        for (auto& t : now) sendRec(t);
+        XPLMEndWeatherUpdate(1, 0);
+    }
+    if (!rest.empty()) {
+        const bool idle = g_pendingTodo.empty() && g_pendingGone.empty();
+        for (auto& t : rest) g_pendingTodo.push_back(std::move(t));
+        if (idle) { g_pendingImmediate = g_pendingManual = false; g_releaseStepS = 0.0; }
+    }
+}
 void eraseRec(const std::string& k) {
     auto it = g_recs.find(k);
     if (it == g_recs.end()) return;
@@ -1984,9 +2069,11 @@ void groundSnowTick() {
         if (xpOwnRealWeather()) { g_snowNote = "X-Plane's real weather is on and sets the snow."; g_snowDepth = -1; snowRelease("X-Plane's real-world weather is on and sets the snow itself", false); return; }
         if (!snowAddon().empty()) { g_snowNote = snowAddon() + " sets the snow."; g_snowDepth = -1; snowRelease("another add-on sets the snow", false); return; }
         if (!g_firstApplyDone || (lat == 0.0 && lon == 0.0)) return;   // not among the start-up's downloads
-        // a new answer every 30 minutes, or 20 nm on (at most one a minute)
+        // a new answer every 30 minutes, or 20 nm on (at most one a minute); 60 nm on above 20,000 ft over the ground, where it was most of
+        // all open-meteo.com requests of a flight (190 of 254 in 8 hours)
+        const double stepNm = g_drAgl && XPLMGetDataf(g_drAgl) > 6096.0f ? 60.0 : 20.0;
         const double since = std::chrono::duration<double>(now - askedAt).count();
-        if (!g_snowBusy && (!asked || (since > (failed ? 300.0 : 60.0) && (since > 1800.0 || g_snowPts.empty() || wx::distNm(lat, lon, askLat, askLon) > 20.0)))) {
+        if (!g_snowBusy && (!asked || (since > (failed ? 300.0 : 60.0) && (since > 1800.0 || g_snowPts.empty() || wx::distNm(lat, lon, askLat, askLon) > stepNm)))) {
             if (g_snowTh.joinable()) g_snowTh.join();   // finished: g_snowBusy is false
             asked = true; askedAt = now; askLat = lat; askLon = lon;
             g_snowBusy = true; g_snowCancel = false;
@@ -3481,7 +3568,17 @@ void applyResult(const wx::FetchResult& res, bool fromFetch) {
     {   const int vs = smoothVisibility(todo);   // 5.1.15
         if (vs > 0) logf("visibility: %d area record(s) eased towards their neighbours so it does not step at record edges (vis_smooth_nm = %.0f)", vs, g_cfg.visSmoothNm); }
     matchEmptyLayers(todo);
+    double wasSl = 0, isSl = 0;   // hPa at the aircraft, by the records: of before, and of this update
+    const double acLat = g_drLat ? XPLMGetDatad(g_drLat) : 0, acLon = g_drLon ? XPLMGetDatad(g_drLon) : 0;
+    const bool hadSl = !full && !g_startupPhase && g_slpWrote > 0.0f && inFlight() && slFieldAt(acLat, acLon, wasSl);
     smoothPressure(todo, res.stations, res.modelMsl);
+    {
+        float sh = 0;
+        if (hadSl && slFieldAt(acLat, acLon, isSl)) sh = (float)((wasSl - isSl) * 100.0) + g_recShift;
+        if (std::fabs(sh) < wx::kMaxSlpStepPa || std::fabs(sh) > 6000.0f) sh = 0;
+        if (std::fabs(sh) > 300.0f) logf("pressure at the aircraft: the new weather's is %+.1f hPa from the one set: the records follow at 1 hPa per 20 s so the altitude stays steady", -sh / 100.0f);
+        g_recShift = sh;
+    }
     if (g_cfg.dumpRecords) dumpRecords(todo);
     {
         static std::string lastNote;
@@ -3541,6 +3638,8 @@ void applyResult(const wx::FetchResult& res, bool fromFetch) {
                      newlyGone.size(), keptGone + newlyGone.size(), g_cfg.keptAirportsMax);
         }
     }
+    if (replaceAll) g_recShift = 0;
+    for (auto& t : todo) { t.rec.slShift = 0; setShift(t.rec, g_recShift); }
     if (!full && !replaceAll) {   // only what changed goes to X-Plane
         std::vector<Todo> changed;
         for (auto& t : todo) {
@@ -3548,7 +3647,7 @@ void applyResult(const wx::FetchResult& res, bool fromFetch) {
             if (it != g_recs.end() && it->second.airport == t.rec.airport) {
                 XPLMWeatherInfo_t a = t.rec.info;
                 a.age = 0.0f;
-                if (std::memcmp(&it->second.info, &a, sizeof a) == 0 || nearlySame(it->second.info, a)) continue;
+                if (std::memcmp(&it->second.info, &a, sizeof a) == 0 || nearlySame(it->second.info, a)) { it->second.slShift = t.rec.slShift; continue; }   // as good as sent: that much held back
             }
             changed.push_back(t);
         }
@@ -3774,10 +3873,11 @@ static bool g_autoHazeVis = false, g_visRaised = false;   // this flight: the ba
 bool autoHazeLoaded() {   // known by its settings command (AutoHaze 2.3 and later); scripts load after the aircraft, so looked up each time
     return XPLMFindCommand("AutoHaze/open_settings") != nullptr;
 }
-static float g_slpWrote = 0.0f;     // the base sea-level pressure written last, this flight (0: none yet)
 static bool g_columnFree = true;    // the temperatures still go from X-Plane's own to WXPlane's (a new flight or place): not held to kMaxColumnStepFt
 bool inFlight() { static XPLMDataRef dr = XPLMFindDataRef("sim/flightmodel/position/y_agl"); const float a = dr ? XPLMGetDataf(dr) : 0.0f; return std::isfinite(a) && a > 150.0f; }
-static int g_slpFights = 0;   // times X-Plane put its base sea-level pressure back after WXPlane wrote it, this flight
+static int g_slpFights = 0;   // times X-Plane put its base sea-level pressure back after WXPlane wrote it, this flight (for the log)
+static float g_tWrote[XPLM_NUM_TEMPERATURE_LAYERS];   // the base temperatures written last (g_rwHaveT && g_tHave)
+static bool g_tHave = false;
 bool g_rwHaveW = false, g_rwHaveT = false, g_rwHaveTro = false;
 std::time_t g_rwLast = 0;
 
@@ -3867,26 +3967,34 @@ void baseSteady() {
     // minutes. With the base at WXPlane's own value there is nothing different to blend in. Put back when WXPlane is switched off.
     if (g_cfg.xpBasePressure) {
         static XPLMDataRef drSlp = XPLMFindDataRef("sim/weather/region/sealevel_pressure_pas");
-        int& slpFights = g_slpFights;      // X-Plane changed it back after a write: after 6 times it is left until the next flight
+        // 5.1.15: kept up for the whole flight. Before, WXPlane left the base alone after X-Plane had "changed it back" 6 times - but mostly
+        // X-Plane had only not taken the new value yet (after an update it can hold the old one for a minute). The base then stood still for the
+        // rest of the flight while the records moved on, and X-Plane went back and forth between the two: a customer at FL320 (2026-12-12,
+        // base left at 1025.0) got 1017.3, 1023.1, 1016.4, 1019.0, 1025.0, 1012.9 hPa within minutes, 200-300 ft up and down.
+        int& slpFights = g_slpFights;
         float& wrote = g_slpWrote;
         static bool reported = false;
         double fs;
         const double lat = g_drLat ? XPLMGetDatad(g_drLat) : 0, lon = g_drLon ? XPLMGetDatad(g_drLon) : 0;
         if (!drSlp || !XPLMCanWriteDataRef(drSlp)) {
             if (!reported) { reported = true; logf("X-Plane's base sea-level pressure (sim/weather/region/sealevel_pressure_pas) is not writable here: left as it is"); }
-        } else if (slpFights < 6 && slFieldAt(lat, lon, fs)) {
+        } else if (slFieldAt(lat, lon, fs)) {
             const float cur = XPLMGetDataf(drSlp), want = (float)(std::round(fs * 10.0) * 10.0);
             // 5.1.15: in flight at most 1 hPa per write; while it is under way every write goes on, however small the rest
-            const float target = std::round(wx::slpStep(wrote, want, inFlight()));
+            // from what X-Plane holds where that is an earlier value of WXPlane's it has not moved on from yet: steps do not pile up behind it
+            const bool lagging = std::isfinite(cur) && wrote > 0.0f && std::fabs(cur - wrote) > 50.0f && std::fabs(cur - wrote) <= 150.0f;
+            const float target = std::round(wx::slpStep(lagging ? cur : wrote, want, inFlight()));
             if (std::isfinite(cur) && cur > 85000.0f && cur < 110000.0f && std::fabs(cur - want) > 50.0f) {
                 if (!g_regionSaved.slp) {
                     g_regionSaved.slp = true; g_regionSaved.slpPa = cur;
                     logf("X-Plane's own base sea-level pressure %.1f hPa set to WXPlane's at the aircraft, %.1f hPa, while WXPlane sets the weather - X-Plane "
                          "blends the base in while it fades new weather in (put back when WXPlane is switched off; xp_base_pressure = 0 leaves it)", cur / 100.0, target / 100.0);
-                } else if (wrote > 0.0f && std::fabs(cur - wrote) > 50.0f) {
-                    ++slpFights;
-                    logf("X-Plane's own base sea-level pressure was changed to %.1f hPa after WXPlane set it: set to %.1f hPa again%s", cur / 100.0, target / 100.0,
-                         slpFights >= 6 ? " (6 times this flight: left until the aircraft is moved or a new flight is loaded)" : "");
+                } else if (wrote > 0.0f && std::fabs(cur - wrote) > 150.0f) {
+                    static std::time_t said = 0;
+                    if (++slpFights <= 3 || std::time(nullptr) - said > 600) {
+                        said = std::time(nullptr);
+                        logf("X-Plane's own base sea-level pressure was changed to %.1f hPa after WXPlane set it: set to %.1f hPa again (time %d this flight)", cur / 100.0, target / 100.0, slpFights);
+                    }
                 }
                 static std::time_t lastSay = 0;
                 if (std::fabs(want - target) > 300.0f && std::time(nullptr) - lastSay > 120) { lastSay = std::time(nullptr); logf("base sea-level pressure: %.1f hPa from the new weather's, moving 1 hPa per 20 s so the altitude stays steady", (want - target) / 100.0); }
@@ -3954,6 +4062,46 @@ void baseSteady() {
             logf("X-Plane's own base visibility (%.1f sm) raised to 10 sm while WXPlane sets the weather (put back when it is switched off)", v);
         }
     }
+}
+
+// 5.1.15, once a second: X-Plane putting its own base pressure or temperatures back (a weather reload, another add-on) is put right at once,
+// not up to 20 s later, so the altimeter does not go there and back. Told from X-Plane only being slow to take a new value by the jump: from one
+// second to the next, away from what WXPlane wrote. At most 6 times in 5 minutes; after that the 20 s writes do it.
+void guardBase() {
+    static XPLMDataRef drS = XPLMFindDataRef("sim/weather/region/sealevel_pressure_pas"), drT = XPLMFindDataRef("sim/weather/region/temperatures_aloft_deg_c");
+    static float lastP = 0, lastT[XPLM_NUM_TEMPERATURE_LAYERS];
+    static bool haveT = false;
+    static std::time_t since = 0;
+    static int n = 0;
+    if (!g_cfg.enabled || !g_pluginEnabled || g_xpRealWx || !g_firstApplyDone) { lastP = 0; haveT = false; return; }
+    const std::time_t now = std::time(nullptr);
+    if (now - since > 300) { since = now; n = 0; }
+    if (drS && g_cfg.xpBasePressure && g_slpWrote > 0.0f && XPLMCanWriteDataRef(drS)) {
+        float cur = XPLMGetDataf(drS);
+        if (std::isfinite(cur) && lastP > 0.0f && std::fabs(cur - lastP) > 50.0f && std::fabs(cur - g_slpWrote) > std::fabs(lastP - g_slpWrote) + 50.0f && n < 6) {
+            ++n;
+            static std::time_t said = 0;
+            if (now - said > 600) { said = now; logf("X-Plane's own base sea-level pressure went to %.1f hPa by itself: set to WXPlane's %.1f hPa again at once", cur / 100.0, g_slpWrote / 100.0); }
+            XPLMSetDataf(drS, g_slpWrote);
+            cur = g_slpWrote;
+        }
+        lastP = cur;
+    } else lastP = 0;
+    float c[XPLM_NUM_TEMPERATURE_LAYERS];
+    if (drT && g_rwHaveT && g_tHave && !g_columnFree && g_cfg.regionWinds && XPLMGetDatavf(drT, c, 0, XPLM_NUM_TEMPERATURE_LAYERS) == XPLM_NUM_TEMPERATURE_LAYERS) {
+        bool away = false;
+        for (int k = 0; haveT && k < XPLM_NUM_TEMPERATURE_LAYERS; ++k)
+            if (std::isfinite(c[k]) && std::fabs(c[k] - lastT[k]) > 2.0f && std::fabs(c[k] - g_tWrote[k]) > std::fabs(lastT[k] - g_tWrote[k]) + 2.0f) away = true;
+        if (away && n < 6) {
+            ++n;
+            static std::time_t said = 0;
+            if (now - said > 600) { said = now; logf("X-Plane changed its base temperatures by itself: WXPlane's are written again at once"); }
+            XPLMSetDatavf(drT, g_tWrote, 0, XPLM_NUM_TEMPERATURE_LAYERS);
+            std::memcpy(c, g_tWrote, sizeof c);
+        }
+        std::memcpy(lastT, c, sizeof c);
+        haveT = true;
+    } else haveT = false;
 }
 
 void pushRegionWinds(const wx::XpWx& xin) {
@@ -4060,7 +4208,9 @@ void pushRegionWinds(const wx::XpWx& xin) {
             static XPLMDataRef drElev = XPLMFindDataRef("sim/flightmodel/position/elevation");
             if (drElev && inFlight()) {
                 const float s1 = wx::columnStepShare(lv, ct, step, XPLM_NUM_TEMPERATURE_LAYERS, (float)awGet(drElev), wx::kMaxColumnStepFt);
-                if (s1 >= 1.0f) g_columnFree = false;
+                // (not before the new place's own weather is in: until then the profile is still the old place's, and the limit then held the
+                // whole change of a reposition in mid-ocean for half an hour)
+                if (s1 >= 1.0f && g_haveLast && wx::distNm(XPLMGetDatad(g_drLat), XPLMGetDatad(g_drLon), g_lastRes.centerLat, g_lastRes.centerLon) < 200.0) g_columnFree = false;
                 if (!g_columnFree) share = s1;
             }
             for (int k = 0; k < XPLM_NUM_TEMPERATURE_LAYERS; ++k) {
@@ -4072,6 +4222,8 @@ void pushRegionWinds(const wx::XpWx& xin) {
             }
             if (!g_regionSaved.t) g_regionSaved.t = XPLMGetDatavf(drT, g_regionSaved.temp, 0, XPLM_NUM_TEMPERATURE_LAYERS) == XPLM_NUM_TEMPERATURE_LAYERS;
             XPLMSetDatavf(drT, tc, 0, XPLM_NUM_TEMPERATURE_LAYERS);
+            std::memcpy(g_tWrote, tc, sizeof g_tWrote);
+            g_tHave = true;
             for (int k = 0; k < XPLM_NUM_TEMPERATURE_LAYERS; ++k) {
                 if (!haveWrote || std::fabs(tc[k] - wrote[k]) > 0.25f) lastMoveAt = now;
                 wrote[k] = tc[k];
@@ -4443,7 +4595,7 @@ void loadTick(bool staged) {
         if (valid && (pLat != 0 || pLon != 0) && g_firstApplyDone && jumpNm > 20.0 && jumpNm / (gapS / 3600.0) > 2500.0) {
             logf("the aircraft jumped %.0f nm: new weather for the new place", jumpNm);
             g_autoHazeVis = g_visRaised = false;
-            g_slpWrote = 0.0f; g_columnFree = true;   // a new place: straight to its weather
+            g_slpWrote = 0.0f; g_columnFree = true; g_recShift = 0;   // a new place: straight to its weather
             g_slpFights = 0;   // 5.1.14: X-Plane puts its base pressure back to 1013.6 hPa at every new flight; 6 a session ran out on the 4th flight (2026-12-09)
             g_load.start("New location");
             g_loadFetchIssued = false;
@@ -4538,7 +4690,15 @@ float flightLoop(float, float, int, void*) {
     }
     {
         static Clock::time_point nextRegion{};
-        if (Clock::now() >= nextRegion) { nextRegion = Clock::now() + std::chrono::seconds(20); if (g_firstApplyDone) baseSteady(); regionTick(); cloudLook(); }
+        static Clock::time_point nextBase{}, nextGuard{};
+        // 5.1.15: the pressure and the temperatures 10 s apart, each every 20 s: their steps (27 and 40 ft at most) do not add up in one moment
+        if (Clock::now() >= nextRegion) {
+            nextRegion = Clock::now() + std::chrono::seconds(20);
+            nextBase = g_slpWrote > 0.0f ? Clock::now() + std::chrono::seconds(10) : Clock::now();
+            regionTick(); cloudLook();
+        }
+        if (Clock::now() >= nextBase) { nextBase = nextRegion + std::chrono::seconds(20); if (g_firstApplyDone) { baseSteady(); shiftRecords(); } }
+        if (Clock::now() >= nextGuard) { nextGuard = Clock::now() + std::chrono::seconds(1); guardBase(); }
     }
     windshearTick();
     groundSnowTick();
@@ -4610,6 +4770,7 @@ float flightLoop(float, float, int, void*) {
             if (!res.error.empty()) logf("%s", res.error.c_str());
             if (res.stations.empty()) setStatus("No airports within 600 nm", "keeping the last weather");
             else { annotateMagneticVariation(res); applyResult(res, true); }
+            if (res.metarDown && g_cfg.updateMinutes > 2) g_lastRequest = Clock::now() - std::chrono::seconds(g_cfg.updateMinutes * 60 - 120);   // NOAA again in 2 minutes
         }
     }
 
@@ -5280,7 +5441,7 @@ PLUGIN_API int XPluginEnable(void) {
     setStatus(g_cfg.enabled ? "Waiting for sim..." : "Disabled", "");
     if (g_cfg.enabled) { g_load.start("Loading weather"); g_loadFetchIssued = false; }
     g_fetchRunning = false;
-    logf("WXPlane %s enabled (update every %d min, search %.0f nm)", WX_VERSION, g_cfg.updateMinutes, g_cfg.searchNm);
+    logf("WXPlane %s enabled (update every %d min, search %.0f nm; build %s, %s)", WX_VERSION, g_cfg.updateMinutes, g_cfg.searchNm, WX_BUILD, __DATE__);
     return 1;
 }
 

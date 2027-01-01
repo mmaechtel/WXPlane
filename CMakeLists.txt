@@ -139,6 +139,11 @@ add_custom_command(TARGET WXPlane POST_BUILD COMMAND ${CMAKE_COMMAND} -E copy_if
 # The user manual (install, every tab and setting, troubleshooting, credits) ships next to it.
 add_custom_command(TARGET WXPlane POST_BUILD COMMAND ${CMAKE_COMMAND} -E copy_if_different
   "${CMAKE_SOURCE_DIR}/docs/WXPlane_Manual.txt" "${WX_OUT}/WXPlane_Manual.txt")
+# the commit in the log's first line (version.h)
+execute_process(COMMAND git rev-parse --short HEAD WORKING_DIRECTORY "${CMAKE_SOURCE_DIR}" OUTPUT_VARIABLE WX_COMMIT OUTPUT_STRIP_TRAILING_WHITESPACE ERROR_QUIET)
+if(WX_COMMIT)
+  set_source_files_properties(src/plugin.cpp PROPERTIES COMPILE_DEFINITIONS "WX_BUILD=\"${WX_COMMIT}\"")
+endif()
 # SkunkCrafts Updater: the plugin folder carries skunkcrafts_updater.cfg, which tells the updater app where WXPlane's update depot is
 # (the "release" branch of the GitHub repo, made by tools/skunkcrafts_release.sh) and which version this download is.
 file(STRINGS "${CMAKE_SOURCE_DIR}/src/version.h" WX_VERSION_LINE REGEX "#define WX_VERSION ")
@@ -192,5 +197,30 @@ if(WX_BUILD_TESTS)
       set_tests_properties(harness_SCENARIOS_${mode} PROPERTIES ENVIRONMENT "HARNESS_SCENARIOS=${mode}" TIMEOUT 900)
     endforeach()
     set_tests_properties(harness_default PROPERTIES TIMEOUT 900)
+    # whole ocean flights on a virtual clock (tests/flight_sim.cpp): no altitude jump, whatever the weather and the downloads do
+    find_package(Python3 COMPONENTS Interpreter QUIET)
+    if(Python3_FOUND AND CMAKE_SYSTEM_NAME STREQUAL "Linux")
+      add_custom_command(OUTPUT ${CMAKE_BINARY_DIR}/flight_base.cpp
+        COMMAND ${Python3_EXECUTABLE} ${CMAKE_SOURCE_DIR}/tests/flight_prep.py ${CMAKE_SOURCE_DIR}/tests/harness.cpp ${CMAKE_BINARY_DIR}/flight_base.cpp
+        DEPENDS tests/harness.cpp tests/flight_prep.py)
+      add_executable(flight_sim tests/flight_sim.cpp ${WX_CORE_SOURCES} src/http.cpp src/fetcher.cpp src/turbfetch.cpp src/worldfetch.cpp src/wxgl.cpp src/plugin.cpp)
+      set_source_files_properties(tests/flight_sim.cpp PROPERTIES OBJECT_DEPENDS ${CMAKE_BINARY_DIR}/flight_base.cpp)
+      target_include_directories(flight_sim BEFORE PRIVATE tests/stubs src tests)
+      target_compile_definitions(flight_sim PRIVATE WX_HARNESS=1 WX_HARNESS_DATA="${CMAKE_SOURCE_DIR}/tests/data/harness" HBASE="${CMAKE_BINARY_DIR}/flight_base.cpp")
+      target_link_libraries(flight_sim PRIVATE wx_codecs ZLIB::ZLIB Threads::Threads ${CMAKE_DL_LIBS})
+      set_target_properties(flight_sim PROPERTIES ENABLE_EXPORTS ON CXX_VISIBILITY_PRESET default VISIBILITY_INLINES_HIDDEN OFF)   # its clock must reach libstdc++
+      function(wx_flight name)
+        add_test(NAME flight_${name} COMMAND flight_sim name=${name} epoch=500000 maxjump=45 ${ARGN} WORKING_DIRECTORY ${CMAKE_SOURCE_DIR})
+        set_tests_properties(flight_${name} PROPERTIES TIMEOUT 900)
+      endfunction()
+      wx_flight(slow_base "route=RJAA KSFO" min=480 lag=45 low=45,-170,0.2,1.0,-35,400,-0.4 low=48,158,0.2,1.0,-38,350,0)          # X-Plane slow to take the base pressure
+      wx_flight(base_reset "route=KSEA RJTT" min=480 xpreset=30.1 xptemp=47.1 low=45,-170,0.2,1.0,-35,400,-0.4)                      # X-Plane puts its own base back
+      wx_flight(deep_low "route=KSFO RJTT" fl=360 gs=400 min=660 low=41.89,153.55,0.5,1.6,-30.3,250,-2.5)
+      wx_flight(cyclone_arrival "route=-12,178 NFFN" min=130 gs=300 fl=0:150,60:30 maxoff=2 low=-16.9,178.2,0,0.05,-50,80 stbias=1)
+      wx_flight(metar_outage "route=PHNL PMDY RJAA" min=330 down=metar:50,110 low=27,-172,0.1,0.3,-35,250,-1)
+      wx_flight(wrong_island "route=PHNL PWAK PGUM" min=330 bad=PWAK:30)
+      wx_flight(model_outage "route=PHNL PWAK PGUM" min=330 drop=PWAK down=model:150,330 low=21,172,0,-0.3,-35,200,-0.5)
+      wx_flight(reposition "route=PHNL PGUM" min=240 tele=90,50,-172 low=45,-170,0.2,1.0,-35,400,-0.4)
+    endif()
   endif()
 endif()

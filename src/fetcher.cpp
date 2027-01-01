@@ -181,15 +181,33 @@ FetchResult Fetcher::fetch(const FetchRequest& rq) {
         prevRadius = radius;
         std::string body, err;
         long status = 0;
+        // 5.1.15: NOAA failing stopped the model's update too. Over the sea, where the weather is mostly the model's, the pressure then stood
+        // still for the whole outage and caught up at once (28 hPa after an hour in a simulated Honolulu - Midway flight): the last reports
+        // are used again there, with the model as it is now. With three airports or more in reach the weather set stays, as before.
+        auto failed = [&](const std::string& text, const std::string& svc) {
+            setSvc(kSvcMetar, SvcState::Down, svc, now);
+            res.error = text;
+            size_t inRange = 0;
+            std::vector<Station> again;
+            for (Station s : lastKeep_) {
+                s.distNm = distNm(rq.lat, rq.lon, s.lat, s.lon);
+                if (s.distNm > 630.0 || reportAgeSeconds(s.report, now) > cfg.maxAgeHours * 3600.0) continue;
+                if (s.distNm <= cfg.searchNm) ++inRange;
+                again.push_back(std::move(s));
+            }
+            if (!hadKeep_ || inRange >= 3 || !cfg.useAloft || !cfg.oceanModelWeather) return false;
+            keep = std::move(again);
+            res.metarDown = true;
+            return true;
+        };
         if (!httpGet(awcMetarUrl(rq.lat, rq.lon, radius), body, status, err)) {
-            res.error = "NOAA METAR: " + err;
-            setSvc(kSvcMetar, SvcState::Down, err, now);
+            if (failed("NOAA METAR: " + err, err)) break;
             copySvc(res);
             return res;
         }
         std::string perr;
         std::vector<Station> all = parseAwcMetarJson(body, &perr);
-        if (!perr.empty() && !body.empty()) { res.error = perr; setSvc(kSvcMetar, SvcState::Down, "unreadable answer: " + perr, now); copySvc(res); return res; }
+        if (!perr.empty() && !body.empty()) { if (failed(perr, "unreadable answer: " + perr)) break; copySvc(res); return res; }
         {   // near the 180 degree line: the rest of the area, on its other side (without it the reports of this side stand)
             const std::string ax = awcMetarUrlAcross(rq.lat, rq.lon, radius);
             std::string xb, xe; long xs = 0;
@@ -205,6 +223,14 @@ FetchResult Fetcher::fetch(const FetchRequest& rq) {
             if (reportAgeSeconds(s.report, now) > cfg.maxAgeHours * 3600.0) continue;
             keep.push_back(std::move(s));
         }
+        if (radius == cfg.searchNm && keep.size() < 3) {   // 5.1.15: an island's report missing from one answer: its last one stands until it is 90 minutes old
+            for (Station s : lastKeep_) {
+                s.distNm = distNm(rq.lat, rq.lon, s.lat, s.lon);
+                if (s.distNm > radius || reportAgeSeconds(s.report, now) > std::min(5400.0, cfg.maxAgeHours * 3600.0)) continue;
+                if (std::any_of(keep.begin(), keep.end(), [&](const Station& k) { return k.icao == s.icao; })) continue;
+                keep.push_back(std::move(s));
+            }
+        }
         if (!keep.empty()) {
             if (radius > cfg.searchNm) widened = "no METARs within " + std::to_string((int)cfg.searchNm) + " nm (open water?): the search was widened to " + std::to_string((int)radius) + " nm";
             break;
@@ -214,7 +240,9 @@ FetchResult Fetcher::fetch(const FetchRequest& rq) {
     std::sort(keep.begin(), keep.end(), [](const Station& a, const Station& b) { return a.distNm < b.distNm; });
     if ((int)keep.size() > cfg.maxStations) keep.resize((size_t)cfg.maxStations);
     res.metarCount = (int)keep.size();
-    setSvc(kSvcMetar, SvcState::Ok, keep.empty() ? std::string("answering; no reports within 600 nm") : std::to_string(keep.size()) + " report(s)", now);
+    lastKeep_ = keep;
+    hadKeep_ = true;
+    if (!res.metarDown) setSvc(kSvcMetar, SvcState::Ok, keep.empty() ? std::string("answering; no reports within 600 nm") : std::to_string(keep.size()) + " report(s)", now);
     res.elevNote = checkStationElevations(keep);
 
     // 2) ATIS for the closest airports (D-ATIS covers major US airports; others simply return nothing).
@@ -296,6 +324,7 @@ FetchResult Fetcher::fetch(const FetchRequest& rq) {
             int added = 0;
             for (const auto& p : mp) {
                 if (!p.sfc) continue;
+                if (!airports.empty() && distNm(rq.lat, rq.lon, p.lat, p.lon) > 250.0) continue;   // 5.1.15: an earlier download from far back along the route
                 if (!noNear && (p.elevM > 10.0 || std::any_of(airports.begin(), airports.end(), [&](const Station& a) { return distNm(a.lat, a.lon, p.lat, p.lon) < 60.0; }))) continue;
                 Station st = modelStation(p, now);
                 st.distNm = distNm(rq.lat, rq.lon, st.lat, st.lon);
@@ -319,7 +348,10 @@ FetchResult Fetcher::fetch(const FetchRequest& rq) {
     res.filledElements += spreadHighCloud(keep, 80.0);   // high cloud the automatic stations cannot see
     res.stations = std::move(keep);
     res.ok = true;
-    if (res.stations.empty()) res.error = "no METARs within 600 nm: the weather already set is kept";
+    if (res.metarDown) {
+        if (res.stations.empty() || res.modelMsl.empty()) { res.ok = false; copySvc(res); return res; }   // nothing newer than what is set
+        res.error += " - the last reports are used again, with the global model as it is now";
+    } else if (res.stations.empty()) res.error = "no METARs within 600 nm: the weather already set is kept";
     else if (!widened.empty()) res.error = widened;
     copySvc(res);
     return res;
@@ -606,6 +638,8 @@ std::time_t Fetcher::operaNewestPublished(std::time_t now) {
 // for at least 15 minutes. The lattice is moved only when the aircraft's (projected) node changes AND the lattice is at least 15
 // minutes old, or at once when the aircraft is more than 1.6 node spacings from the centre (a reposition). That caps a jet at
 // 4 downloads an hour of each kind: about 320 Open-Meteo calls an hour instead of about 970 (free allowance, 2026-11-09).
+// 5.1.15: 9 minutes instead of 15. With an update every 5 minutes, 15 became 15-20: a jet was out of the lattice by then, and the pressure
+// stood still and caught up (the cause of 7 of the 10 worst of 300 simulated Pacific flights). Measured there: 15-20 % more downloads.
 static double lonStepFor(double lat) {
     const double c = std::cos(std::fabs(lat) * 3.14159265358979323846 / 180.0);
     double st = c > 0.01 ? std::round(1.0 / c) : 6.0;
@@ -629,7 +663,7 @@ void Fetcher::chooseLattice(const FetchRequest& rq, std::time_t now) {
         if (dLon > 180) dLon = 360 - dLon;
         const bool inside = std::fabs(rq.lat - lattLat_) <= 1.6 && dLon <= 1.6 * lattStep_;
         const bool sameNode = std::fabs(nLat - lattLat_) < 0.5 && std::fabs(wrapLon(nLon - lattLon_)) < 0.5;
-        if (inside && (sameNode || now - lattTime_ < 900)) return;
+        if (inside && (sameNode || now - lattTime_ < 540)) return;
     }
     lattHave_ = true; lattLat_ = nLat; lattLon_ = nLon; lattStep_ = step; lattTime_ = now;
 }
@@ -649,7 +683,11 @@ std::vector<ModelPoint> Fetcher::fetchModelClouds(const FetchRequest& rq, std::t
     // The same 3x3 lattice as the winds (chosen there), every 30 minutes (cloud cover changes slowly; it keeps the open-meteo.com cost low).
     if (!lattHave_) chooseLattice(rq, now);
     const double cLat = lattLat_, cLon = lattLon_;
-    if (!cloudCache_.empty() && now - cloudTime_ < 1800 && cloudLat_ == cLat && cloudLon_ == cLon) return cloudCache_;
+    auto cloudNow = [&]() -> std::vector<ModelPoint> {   // 5.1.15: the same answer, read for this moment
+        std::vector<ModelPoint> v = parseOpenMeteoClouds(cloudBody_, cloudPts_, (long long)now, nullptr);
+        return v.empty() ? cloudCache_ : v;
+    };
+    if (!cloudCache_.empty() && now - cloudTime_ < 1800 && cloudLat_ == cLat && cloudLon_ == cLon) return cloudNow();
     const std::vector<std::pair<double, double>> pts = latticePoints();
     std::string body, err;
     long st = 0;
@@ -657,10 +695,10 @@ std::vector<ModelPoint> Fetcher::fetchModelClouds(const FetchRequest& rq, std::t
     if (httpGet(openMeteoCloudUrl(pts), body, st, err, 20)) got = parseOpenMeteoClouds(body, pts, (long long)now, &err);
     if (got.empty()) {
         note = "global-model clouds unavailable (" + (err.empty() ? std::string("no data") : err) + ")";
-        if (!cloudCache_.empty() && now - cloudTime_ < 3 * 3600) { note += ", using the earlier download"; return cloudCache_; }
+        if (!cloudCache_.empty() && now - cloudTime_ < 3 * 3600) { note += ", using the earlier download"; return cloudNow(); }
         return {};
     }
-    cloudCache_ = got; cloudTime_ = now; cloudLat_ = cLat; cloudLon_ = cLon;
+    cloudCache_ = got; cloudBody_ = std::move(body); cloudPts_ = pts; cloudTime_ = now; cloudLat_ = cLat; cloudLon_ = cLon;
     char b[120];
     std::snprintf(b, sizeof b, "global-model clouds and surface weather: %zu of %zu point(s)", got.size(), pts.size());
     note = b;
@@ -677,7 +715,11 @@ std::vector<AloftStation> Fetcher::fetchUpperAir(const FetchRequest& rq, std::ti
     (void)known;
     chooseLattice(rq, now);
     const double cLat = lattLat_, cLon = lattLon_;
-    if (!upCache_.empty() && now - upTime_ < 2700 && upLat_ == cLat && upLon_ == cLon) return upCache_;
+    auto upNow = [&]() -> std::vector<AloftStation> {   // 5.1.15: the same answer, read for this moment
+        std::vector<AloftStation> v = parseOpenMeteo(upBody_, upPts_, upLevels_, (long long)now, nullptr);
+        return v.empty() ? upCache_ : v;
+    };
+    if (!upCache_.empty() && now - upTime_ < 2700 && upLat_ == cLat && upLon_ == cLon) return upNow();
     const std::vector<std::pair<double, double>> pts = latticePoints();
     const std::vector<int> full = {925, 850, 700, 500, 400, 300, 250, 200, 150, 100, 70};
     const std::vector<int> safe = {925, 850, 700, 500, 400, 300, 250, 200};   // if the endpoint refuses the highest levels
@@ -693,12 +735,12 @@ std::vector<AloftStation> Fetcher::fetchUpperAir(const FetchRequest& rq, std::ti
         std::string perr;
         got = parseOpenMeteo(body, pts, *lv, (long long)now, &perr);
         sample = body.substr(0, 200);
-        if (!got.empty()) break;
+        if (!got.empty()) { upBody_ = std::move(body); upPts_ = pts; upLevels_ = *lv; break; }
         if (why.empty()) why = perr;
     }
     if (got.empty()) {
         note = "global-model winds aloft unavailable (" + (why.empty() ? std::string("no data") : why) + ")";
-        if (!upCache_.empty() && now - upTime_ < 3 * 3600) { note += ", using the earlier download"; return upCache_; }
+        if (!upCache_.empty() && now - upTime_ < 3 * 3600) { note += ", using the earlier download"; return upNow(); }
         return {};
     }
     upCache_ = got; upTime_ = now; upLat_ = cLat; upLon_ = cLon;

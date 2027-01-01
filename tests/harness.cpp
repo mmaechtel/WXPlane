@@ -340,7 +340,7 @@ static bool g_florida = false;   // HARNESS_HIGHDECK (5.1.11): KFLL reports SCT1
 static std::string g_cwidAlt = "3036";   // CWID's altimeter setting: wrong by about 15 hPa; HARNESS_APPROACH_GRADIENT: 3012, a real gradient across the area   // HARNESS_SPARSE: Yellowknife, the other airports 74-110 nm away, one of them with a wrong altimeter setting
 static bool g_highField = false;   // HARNESS_HIGHFIELD: four fields around Denver, 1,500-1,800 m high, 15-20 C colder than standard
 static bool g_island = false; static std::atomic<double> g_islandHpa{1006.3};   // HARNESS_ISLAND: one island and the model's sea-level pressure
-static bool g_ocean = false, g_oceanModel = false; static int g_oceanMetar = 0;   // HARNESS_OCEAN: METAR searches answer HTTP 204 (open water)   // HARNESS_TURB: pilot reports served for /api/data/pirep
+static std::atomic<bool> g_ocean{false}, g_oceanModel{false}; static int g_oceanMetar = 0;   // HARNESS_OCEAN: METAR searches answer HTTP 204 (open water)   // HARNESS_TURB: pilot reports served for /api/data/pirep
 static std::string g_gtgnFile, g_gtgnName, g_gtgnHour, g_ecFile, g_ecIndex;   // synthetic turbulence data (HARNESS_TURB)
 static void (*g_ecBuild)(std::time_t run, int step) = nullptr;   // HARNESS_TURB: builds the synthetic ECMWF index/file for one run+step
 static std::vector<std::string> g_urls;
@@ -1623,7 +1623,7 @@ static int runApproach() {
 }
 
 // HARNESS_EDGES (5.1.9, xp_base_pressure): X-Plane's base sea-level pressure not writable (left, said once); writable later (set, the
-// preset's value saved); X-Plane putting its own value back after each write (set again, then left after 6 times); switched off (the
+// preset's value saved); X-Plane putting its own value back after each write (5.1.15: set again every time, all flight long; before, left after 6 times); switched off (the
 // preset's value back).
 static int runEdges() {
     const char* kCfg = hpath("WXPlane.cfg");
@@ -1653,12 +1653,12 @@ static int runEdges() {
     std::printf("[edges] writable: base %.1f hPa\n", g_baseSlp / 100.0);
     CHECK(g_baseSlp > 101000.0f && g_baseSlp < 102500.0f && g_logAll.find("base sea-level pressure 995.0 hPa set to WXPlane's") != std::string::npos);
     std::string all;
-    for (int k = 2; k <= 8; ++k) { g_baseSlp = 100000.0f; update(k); all += g_logAll; }   // X-Plane puts 1000 hPa back after every write
-    std::printf("[edges] after X-Plane changed it back 7 times: base %.1f hPa\n", g_baseSlp / 100.0);
-    size_t fights = 0;
-    for (size_t at = all.find("was changed to 1000.0 hPa after WXPlane set it"); at != std::string::npos; at = all.find("was changed to 1000.0 hPa after WXPlane set it", at + 1)) ++fights;
-    CHECK(fights == 6 && all.find("(6 times this flight: left until the aircraft is moved or a new flight is loaded)") != std::string::npos);
-    CHECK(g_baseSlp == 100000.0f);   // the 7th time it is left
+    for (int k = 2; k <= 12; ++k) {   // X-Plane puts 1000 hPa back after every write
+        g_baseSlp = 100000.0f; update(k); all += g_logAll;
+        CHECK(g_baseSlp > 101000.0f && g_baseSlp < 102500.0f);
+    }
+    std::printf("[edges] after X-Plane changed it back 11 times: base %.1f hPa\n", g_baseSlp / 100.0);
+    CHECK(all.find("left until") == std::string::npos && all.find("1000.0 hPa") != std::string::npos);
     {   // 5.1.14: a line logged on another thread reaches X-Plane only from the main thread, in order
         g_logAll.clear();
         wxHarnessLog(true, "from a worker thread");
@@ -1669,7 +1669,7 @@ static int runEdges() {
         CHECK(g_offThreadXplm == 0 && w != std::string::npos && m != std::string::npos && w < m);
     }
     XPluginReceiveMessage(0, 103, nullptr);   // 5.1.14: a new flight (XPLM_MSG_AIRPORT_LOADED) starts the count again
-    g_baseSlp = 100000.0f; update(9);
+    g_baseSlp = 100000.0f; update(13);
     std::printf("[edges] after a new flight: base %.1f hPa\n", g_baseSlp / 100.0);
     CHECK(g_baseSlp > 101000.0f && g_baseSlp < 102500.0f);
     XPluginDisable();

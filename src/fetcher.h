@@ -34,6 +34,7 @@ struct FetchResult {
     std::vector<Station> stations; // nearest first
     std::vector<MslPoint> modelMsl; // the global model's sea-level pressure around the aircraft (the last good download)
     int metarCount = 0;
+    bool metarDown = false;  // NOAA did not answer: the last reports were used again, with the current model (5.1.15, over the sea)
     int atisCount = 0;
     int noaaFixes = 0;       // reports where NOAA's decoded fields corrected or completed the text parse
     int filledElements = 0;  // elements filled from neighbouring stations
@@ -81,6 +82,11 @@ private:
     // global-model winds aloft (Open-Meteo GFS), worker thread only
     std::vector<AloftStation> upCache_;
     std::vector<ModelPoint> cloudCache_;
+    std::string upBody_, cloudBody_;                       // the answers themselves: read again for the time of every update (hourlyValue)
+    std::vector<std::pair<double, double>> upPts_, cloudPts_;
+    std::vector<int> upLevels_;
+    bool hadKeep_ = false;                                 // there was an update before (lastKeep_ may be empty: mid-ocean)
+    std::vector<Station> lastKeep_;                        // the airports of the last update (NOAA failing, or an island's report missing for a while)
     std::time_t cloudTime_ = 0;
     double cloudLat_ = 999, cloudLon_ = 999;
     std::vector<ModelPoint> fetchModelClouds(const FetchRequest& r, std::time_t now, std::string& note);

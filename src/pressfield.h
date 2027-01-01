@@ -16,7 +16,7 @@ namespace wx {
 // X-Plane's altimeter setting read 30.14 inHg at 17 nm (where the tiles still reach in) and came down to the METAR's 29.92 inside
 // 12 nm, with the mean moving between updates as stations came into and went out of the search radius.
 struct PField {
-    struct Q { double lat, lon, v, r; };
+    struct Q { double lat, lon, v, r, x = 0; };   // x: more difference allowed (hPa), where the global model itself has a steep slope
     std::vector<Q> q;
     double anchorNm = 0;
     bool smooth(double lat, double lon, double& out) const {
@@ -41,7 +41,7 @@ struct PField {
             if (anchorNm <= 0 || !smooth(e.lat, e.lon, m)) continue;
             double nn = 1e9;
             for (const auto& o : q) if (&o != &e) nn = std::min(nn, distNm(e.lat, e.lon, o.lat, o.lon));
-            const double cap = 1.0 + 0.06 * std::min(nn, 200.0);
+            const double cap = 1.0 + 0.06 * std::min(nn, 200.0) + e.x;
             e.r = std::max(-cap, std::min(cap, e.v - m));
         }
     }
