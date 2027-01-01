@@ -486,6 +486,27 @@ int main() {
             Config w3; w3.tempFahrenheit = true; w3.windMagnetic = true; saveConfig(fn, w3);
             Config back3; loadConfig(fn, back3); CHECK(back3.tempFahrenheit && back3.windMagnetic);
             Config w4; saveConfig(fn, w4); Config back4; loadConfig(fn, back4); CHECK(!back4.tempFahrenheit && !back4.windMagnetic);
+            {   // an advanced setting added by hand survives the file being written again (start-up, a menu toggle), a written one keeps the value in use
+                { FILE* f = std::fopen(fn, "w"); std::fputs("config_version = 32\napply_frame_ms=0\nupdate_minutes = 7\n# a note\ntransition_s = 45\n", f); std::fclose(f); }
+                Config h; loadConfig(fn, h); CHECK(h.applyFrameMs == 0 && h.transitionS == 45 && h.updateMinutes == 7);
+                h.updateMinutes = 9;
+                saveConfig(fn, h); saveConfig(fn, h);
+                Config h2; loadConfig(fn, h2); CHECK(h2.applyFrameMs == 0 && h2.transitionS == 45 && h2.updateMinutes == 9);
+                std::ifstream in(fn); std::string all((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
+                auto count = [&](const char* k) { int n = 0; for (size_t p = all.find(k); p != std::string::npos; p = all.find(k, p + 1)) ++n; return n; };
+                CHECK(count("apply_frame_ms") == 1 && count("transition_s = 45") == 1 && count("update_minutes") == 1 && count("added by hand") == 1);
+                Config plain; saveConfig(fn, plain); saveConfig(fn, plain);   // (the two lines stay until they are deleted)
+                { FILE* f = std::fopen(fn, "w"); std::fputs("config_version = 32\n", f); std::fclose(f); }
+                saveConfig(fn, plain);
+                std::ifstream in2(fn); std::string all2((std::istreambuf_iterator<char>(in2)), std::istreambuf_iterator<char>());
+                CHECK(all2.find("added by hand") == std::string::npos);
+                // a file of an older version: its advanced lines go once (v22 takes the new start-up defaults), they must not come back
+                { FILE* f = std::fopen(fn, "w"); std::fputs("config_version = 21\ntransition_s = 45\napply_frame_ms = 0\n", f); std::fclose(f); }
+                Config o; loadConfig(fn, o); const double migrated = o.transitionS; saveConfig(fn, o);
+                Config o2; loadConfig(fn, o2); CHECK(o2.transitionS == migrated && o2.transitionS != 45);
+                std::ifstream in3(fn); std::string all3((std::istreambuf_iterator<char>(in3)), std::istreambuf_iterator<char>());
+                CHECK(all3.find("added by hand") == std::string::npos);
+            }
         }
         { Config r26; FILE* f = std::fopen(fn, "w"); std::fputs("config_version = 26\nregion_winds = 0\n", f); std::fclose(f); loadConfig(fn, r26); CHECK(!r26.regionWinds); }
         CHECK(v6.lowCloudType == 2.0 && v6.stationRadiusFactor == 0.49 && v6.fillRadiusFactor == 1.0 && v6.radarMinutes == 5 && v6.searchNm == 80);   // stale cloud settings from earlier builds reset once

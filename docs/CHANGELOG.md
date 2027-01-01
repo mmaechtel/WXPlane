@@ -1,5 +1,8 @@
 # WXPlane changelog
 
+## Unreleased
+- WXPlane.cfg: an advanced setting added by hand (`apply_frame_ms`, `transition_s`, `first_load_immediate` ...) was read once and then lost, because WXPlane writes the file anew at every start and at every switch in its window. Such lines now stay in the file, at its end
+
 ## 5.1.15
 - Altitude swings in cruise, the main cause: WXPlane keeps X-Plane's base pressure at the weather around the aircraft, but left it alone for the rest of the flight after X-Plane had "changed it back" 6 times. Mostly X-Plane had only been slow to take a new value. From then on X-Plane went back and forth between WXPlane's current pressure and the one left behind: 200-300 ft up and down at FL320 in a customer's log (5.1.13). WXPlane now keeps it up for the whole flight, and puts base pressure or temperatures that X-Plane resets by itself right within a second
 - Altitude jumps over the ocean: with one island airport within 120 nm, WXPlane dropped the global model's points around the aircraft. With a single pressure left it stopped updating the pressure, for half an hour at jet speed, and then set it right at once: a jump of about 300 ft beside a deep low in a simulated North Pacific crossing. The model's points now stay beside one or two airports, and its sea-level pressure counts wherever no airport is within 60 nm over the sea

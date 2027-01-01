@@ -5,6 +5,7 @@
 #include <cstdlib>
 #include <fstream>
 #include <sstream>
+#include <vector>
 
 namespace wx {
 
@@ -224,9 +225,26 @@ bool loadConfig(const std::string& path, Config& c) {
     return true;
 }
 
+// The advanced settings are not written (they keep their built-in defaults), but "a line added by hand is still read": such a line
+// used to be read once and then lost, because the file is written anew at every start and at every menu toggle. The lines of the
+// file that set something this function does not write itself are now kept, at the end of the file. Only those of a file of the
+// current config_version, though: an older file's are dropped once, as before, so that a value loadConfig has just migrated away
+// (a transition_s left over from a test build) cannot come back with the next start.
 bool saveConfig(const std::string& path, const Config& c) {
-    std::ofstream f(path, std::ios::trunc);
-    if (!f) return false;
+    std::vector<std::string> byHand;
+    bool current = false;
+    {
+        std::ifstream in(path);
+        std::string line;
+        while (std::getline(in, line)) {
+            line = trim(line);
+            if (line.empty() || line[0] == '#' || line[0] == ';' || line[0] == '=' || line.find('=') == std::string::npos) continue;
+            if (trim(line.substr(0, line.find('='))) == "config_version") { current = std::atoi(line.substr(line.find('=') + 1).c_str()) == kConfigVersion; continue; }
+            byHand.push_back(line);
+        }
+        if (!current) byHand.clear();
+    }
+    std::ostringstream f;
     f << "# WXPlane settings. Edit while X-Plane is closed (menu toggles are saved automatically).\n"
       << "config_version = " << kConfigVersion << "\n"
       << "enabled = " << (c.enabled ? 1 : 0) << "\n"
@@ -336,6 +354,17 @@ bool saveConfig(const std::string& path, const Config& c) {
       << "regen_weather_on_start = " << (c.regenWeatherOnStart ? 1 : 0) << "\n"
       << "radar_minutes = " << c.radarMinutes << "\n"
       << "startup_delay_s = " << c.startupDelayS << "\n";
+    const std::string own = "\n" + f.str();
+    bool first = true;
+    for (const auto& line : byHand) {
+        const std::string k = trim(line.substr(0, line.find('=')));
+        if (own.find("\n" + k + " = ") != std::string::npos) continue;   // written above, with the value in use
+        if (first) { f << "# Advanced settings added by hand (kept as they are; delete a line to go back to its default):\n"; first = false; }
+        f << line << "\n";
+    }
+    std::ofstream out(path, std::ios::trunc);
+    if (!out) return false;
+    out << f.str();
     return true;
 }
 
