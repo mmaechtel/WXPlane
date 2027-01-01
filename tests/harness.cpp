@@ -57,31 +57,35 @@ static float g_agl = 10000.0f;
 static int g_xpChangeMode = 3; static float g_xpVariability = 0.0f;   // X-Plane's own "evolution over time" (3 = static) and "variation across region"
 static double g_lat = 37.60, g_lon = -97.40; // cruising abeam KICT
 
-XPLMMenuID XPLMFindPluginsMenu(void) { return (void*)1; }
-XPLMMenuID XPLMCreateMenu(const char*, XPLMMenuID, int, XPLMMenuHandler_f h, void*) { g_menuHandler = h; return (void*)2; }
-void XPLMDestroyMenu(XPLMMenuID) {}
-int XPLMAppendMenuItem(XPLMMenuID, const char* n, void*, int) { g_menuNames.push_back(n); return (int)g_menuNames.size() - 1; }
-void XPLMAppendMenuSeparator(XPLMMenuID) { g_menuNames.push_back("---"); }
-void XPLMSetMenuItemName(XPLMMenuID, int i, const char* n, int) { g_menuNames[(size_t)i] = n; }
-void XPLMCheckMenuItem(XPLMMenuID, int, XPLMMenuCheck) {}
-void XPLMEnableMenuItem(XPLMMenuID, int, int) {}
+// X-Plane may be called from its main thread only (12.4.4 and later crash on anything else): every call off it is noted, and fails the run
+static std::thread::id g_harnessMain = std::this_thread::get_id();
+static std::atomic<int> g_offThreadXplm{0};   // 5.1.14: X-Plane may only be called from its main thread
+static void xt(const char* fn) { if (std::this_thread::get_id() != g_harnessMain) { ++g_offThreadXplm; std::fprintf(stderr, "XPLM CALL OFF THE MAIN THREAD: %s\n", fn); } }
+XPLMMenuID XPLMFindPluginsMenu(void) { xt(__func__);  return (void*)1; }
+XPLMMenuID XPLMCreateMenu(const char*, XPLMMenuID, int, XPLMMenuHandler_f h, void*) { xt(__func__);  g_menuHandler = h; return (void*)2; }
+void XPLMDestroyMenu(XPLMMenuID) { xt(__func__); }
+int XPLMAppendMenuItem(XPLMMenuID, const char* n, void*, int) { xt(__func__);  g_menuNames.push_back(n); return (int)g_menuNames.size() - 1; }
+void XPLMAppendMenuSeparator(XPLMMenuID) { xt(__func__);  g_menuNames.push_back("---"); }
+void XPLMSetMenuItemName(XPLMMenuID, int i, const char* n, int) { xt(__func__);  g_menuNames[(size_t)i] = n; }
+void XPLMCheckMenuItem(XPLMMenuID, int, XPLMMenuCheck) { xt(__func__); }
+void XPLMEnableMenuItem(XPLMMenuID, int, int) { xt(__func__); }
 // The plugin's main loop, and the frame-time recorder's: the harness calls one through g_cb, which runs both (a "frame" per call)
 XPLMFlightLoop_f g_mainCb = nullptr, g_frameCb = nullptr;
 float bothLoops(float a, float b, int c, void* r) { if (g_frameCb) g_frameCb(a, b, c, r); return g_mainCb ? g_mainCb(a, b, c, r) : 0.0f; }
-XPLMFlightLoopID XPLMCreateFlightLoop(XPLMCreateFlightLoop_t* p) {
+XPLMFlightLoopID XPLMCreateFlightLoop(XPLMCreateFlightLoop_t* p) { xt(__func__); 
     if (p->phase == xplm_FlightLoop_Phase_AfterFlightModel) { g_frameCb = p->callbackFunc; return (void*)4; }
     g_mainCb = p->callbackFunc; g_cb = bothLoops; return (void*)3;
 }
-void XPLMDestroyFlightLoop(XPLMFlightLoopID) {}
-void XPLMScheduleFlightLoop(XPLMFlightLoopID, float, int) {}
+void XPLMDestroyFlightLoop(XPLMFlightLoopID) { xt(__func__); }
+void XPLMScheduleFlightLoop(XPLMFlightLoopID, float, int) { xt(__func__); }
 static float g_turbArr[13] = {0}; static int g_turbWrites = 0;
 // the plugin list: WXPlane itself (id 0) and, when set, another add-on (id 1) for the turbulence-conflict check
 static std::string g_otherPlugin;
-XPLMPluginID XPLMGetMyID() { return 0; }
+XPLMPluginID XPLMGetMyID() { xt(__func__);  return 0; }
 std::string g_otherPath;   // the other plugin's path, when a test sets one
-int XPLMCountPlugins() { return g_otherPlugin.empty() ? 1 : 2; }
-XPLMPluginID XPLMGetNthPlugin(int i) { return i; }
-void XPLMGetPluginInfo(XPLMPluginID id, char* n, char* p, char* s, char* d) {
+int XPLMCountPlugins() { xt(__func__);  return g_otherPlugin.empty() ? 1 : 2; }
+XPLMPluginID XPLMGetNthPlugin(int i) { xt(__func__);  return i; }
+void XPLMGetPluginInfo(XPLMPluginID id, char* n, char* p, char* s, char* d) { xt(__func__); 
     const std::string nm = id == 0 ? std::string("WXPlane") : g_otherPlugin;
     if (n) std::strcpy(n, nm.c_str());
     if (p && id != 0 && !g_otherPath.empty()) { std::strcpy(p, g_otherPath.c_str()); p = nullptr; }
@@ -90,14 +94,14 @@ void XPLMGetPluginInfo(XPLMPluginID id, char* n, char* p, char* s, char* d) {
     if (s) std::strcpy(s, id == 0 ? "com.wxplane.xp12.noaa" : "com.example.other");
     if (d) d[0] = 0;
 }
-int XPLMIsPluginEnabled(XPLMPluginID) { return 1; }
+int XPLMIsPluginEnabled(XPLMPluginID) { xt(__func__);  return 1; }
 // X-Plane's base (manual preset) clouds, rain and visibility: 83 cloud_coverage_percent[3], 84 rain_percent, 85 visibility_reported_sm
 static float g_baseCov[3] = {0, 0, 0}, g_baseRain = 0, g_baseVis = 20, g_baseSlp = 101325.0f;   // 86 sealevel_pressure_pas
 static float g_ambStrength = 1.0f, g_ambMinimum = 0.25f;   // 87, 88: X-Plane's cloud lighting art controls (5.1.10 cloud_brightness)
 static float g_snowNowX = 0.0f, g_frictionX = 0.0f;   // 89, 90 (5.1.15): X-Plane's snow cover control and runway state
 static int g_snowSets = 0, g_frozenSets = 0;           // how often WXPlane wrote the snow cover, and snow or ice on the runway
-XPLMDataRef XPLMFindDataRef(const char* n) { if (std::strstr(n, "wxr/snow_now")) return (void*)89; if (std::strstr(n, "region/runway_friction")) return (void*)90; if (std::strstr(n, "new_clouds/ambient_strength")) return (void*)87; if (std::strstr(n, "new_clouds/ambient_minimum")) return (void*)88; if (std::strstr(n, "region/sealevel_pressure_pas")) return (void*)86; if (std::strstr(n, "region/cloud_coverage_percent")) return (void*)83; if (std::strstr(n, "region/rain_percent")) return (void*)84; if (std::strstr(n, "region/visibility_reported_sm")) return (void*)85; if (std::strstr(n, "region/change_mode")) return (void*)81; if (std::strstr(n, "region/variability_pct")) return (void*)82; if (std::strstr(n, "region/turbulence")) return (void*)79; if (std::strstr(n, "region/weather_source")) return (void*)80; return std::strstr(n, "use_real_weather") ? (void*)77 : std::strstr(n, "position/elevation") ? (void*)78 : std::strstr(n, "frame_rate_period") ? (void*)14 : std::strstr(n, "latitude") ? (void*)10 : std::strstr(n, "longitude") ? (void*)11 : std::strstr(n, "y_agl") ? (void*)13 : (void*)12; }
-int XPLMGetDatavf(XPLMDataRef r, float* out, int off, int n) {
+XPLMDataRef XPLMFindDataRef(const char* n) { xt(__func__);  if (std::strstr(n, "wxr/snow_now")) return (void*)89; if (std::strstr(n, "region/runway_friction")) return (void*)90; if (std::strstr(n, "new_clouds/ambient_strength")) return (void*)87; if (std::strstr(n, "new_clouds/ambient_minimum")) return (void*)88; if (std::strstr(n, "region/sealevel_pressure_pas")) return (void*)86; if (std::strstr(n, "region/cloud_coverage_percent")) return (void*)83; if (std::strstr(n, "region/rain_percent")) return (void*)84; if (std::strstr(n, "region/visibility_reported_sm")) return (void*)85; if (std::strstr(n, "region/change_mode")) return (void*)81; if (std::strstr(n, "region/variability_pct")) return (void*)82; if (std::strstr(n, "region/turbulence")) return (void*)79; if (std::strstr(n, "region/weather_source")) return (void*)80; return std::strstr(n, "use_real_weather") ? (void*)77 : std::strstr(n, "position/elevation") ? (void*)78 : std::strstr(n, "frame_rate_period") ? (void*)14 : std::strstr(n, "latitude") ? (void*)10 : std::strstr(n, "longitude") ? (void*)11 : std::strstr(n, "y_agl") ? (void*)13 : (void*)12; }
+int XPLMGetDatavf(XPLMDataRef r, float* out, int off, int n) { xt(__func__); 
     if (r == (void*)79) { if (!out) return 13; for (int i = 0; i < n && off + i < 13; ++i) out[i] = g_turbArr[off + i]; return n; }
     if (r == (void*)83) { if (!out) return 3; int k = 0; for (; k < n && off + k < 3; ++k) out[k] = g_baseCov[off + k]; return k; }
     static const float lv[13] = {0, 500, 1000, 1500, 2000, 3000, 4000, 5000, 6000, 8000, 10000, 12000, 15000};
@@ -105,17 +109,15 @@ int XPLMGetDatavf(XPLMDataRef r, float* out, int off, int n) {
     for (int i = 0; i < n && off + i < 13; ++i) out[i] = lv[off + i];
     return n;
 }
-float XPLMGetDataf(XPLMDataRef r) { return r == (void*)89 ? g_snowNowX : r == (void*)90 ? g_frictionX : r == (void*)87 ? g_ambStrength : r == (void*)88 ? g_ambMinimum : r == (void*)86 ? g_baseSlp : r == (void*)84 ? g_baseRain : r == (void*)85 ? g_baseVis : r == (void*)82 ? g_xpVariability : r == (void*)14 ? 0.01f : g_agl; }
+float XPLMGetDataf(XPLMDataRef r) { xt(__func__);  return r == (void*)89 ? g_snowNowX : r == (void*)90 ? g_frictionX : r == (void*)87 ? g_ambStrength : r == (void*)88 ? g_ambMinimum : r == (void*)86 ? g_baseSlp : r == (void*)84 ? g_baseRain : r == (void*)85 ? g_baseVis : r == (void*)82 ? g_xpVariability : r == (void*)14 ? 0.01f : g_agl; }
 static double g_elev = 0;
-double XPLMGetDatad(XPLMDataRef r) { return r == (void*)10 ? g_lat : r == (void*)78 ? g_elev : g_lon; }
+double XPLMGetDatad(XPLMDataRef r) { xt(__func__);  return r == (void*)10 ? g_lat : r == (void*)78 ? g_elev : g_lon; }
 static std::string g_logAll;
 static int g_regenCalls = 0;
 static bool g_autoHaze = false;   // HARNESS_AUTOHAZE: AutoHaze's command exists
-XPLMCommandRef XPLMFindCommand(const char* n) { if (g_autoHaze && std::strcmp(n, "AutoHaze/open_settings") == 0) return (void*)0x78; return std::strcmp(n, "sim/operation/regen_weather") == 0 ? (void*)0x77 : nullptr; }
-void XPLMCommandOnce(XPLMCommandRef r) { if (r == (void*)0x77) ++g_regenCalls; }
-static std::thread::id g_harnessMain = std::this_thread::get_id();
-static int g_offThreadXplm = 0;   // 5.1.14: X-Plane may only be called from its main thread
-void XPLMDebugString(const char* s) { if (std::this_thread::get_id() != g_harnessMain) ++g_offThreadXplm; std::printf("  log: %s", s); g_logAll += s; }
+XPLMCommandRef XPLMFindCommand(const char* n) { xt(__func__);  if (g_autoHaze && std::strcmp(n, "AutoHaze/open_settings") == 0) return (void*)0x78; return std::strcmp(n, "sim/operation/regen_weather") == 0 ? (void*)0x77 : nullptr; }
+void XPLMCommandOnce(XPLMCommandRef r) { xt(__func__);  if (r == (void*)0x77) ++g_regenCalls; }
+void XPLMDebugString(const char* s) { xt(__func__);  std::printf("  log: %s", s); g_logAll += s; }
 // Where the harness keeps its X-Plane preferences and WXPlane.cfg: HARNESS_DIR, or a fresh folder of its own (so scenarios can run
 // side by side, as ctest -j does), and where its recorded data is (tests/data/harness, or WX_HARNESS_DATA)
 static const std::string& harnessDir() {
@@ -137,16 +139,16 @@ static const char* hpath(const char* name) {   // a stable C string: the file in
 #endif
 // A Mac (HARNESS_HFS): X-Plane gives HFS paths ("Macintosh HD:tmp:wxharness.X:X-Plane.prf") until the plugin asks for native ones
 static bool g_hfs = false, g_nativePaths = false;
-void XPLMEnableFeature(const char* f, int on) { if (std::strcmp(f, "XPLM_USE_NATIVE_PATHS") == 0) g_nativePaths = on != 0; }
-int XPLMIsFeatureEnabled(const char* f) { return std::strcmp(f, "XPLM_USE_NATIVE_PATHS") == 0 && g_nativePaths ? 1 : 0; }
+void XPLMEnableFeature(const char* f, int on) { xt(__func__);  if (std::strcmp(f, "XPLM_USE_NATIVE_PATHS") == 0) g_nativePaths = on != 0; }
+int XPLMIsFeatureEnabled(const char* f) { xt(__func__);  return std::strcmp(f, "XPLM_USE_NATIVE_PATHS") == 0 && g_nativePaths ? 1 : 0; }
 static std::string hfsOf(const std::string& posix) { std::string h = "Macintosh HD" + posix; for (char& c : h) if (c == '/') c = ':'; return h; }
-void XPLMGetPrefsPath(char* o) { std::strcpy(o, g_hfs && !g_nativePaths ? hfsOf(hpath("X-Plane.prf")).c_str() : hpath("X-Plane.prf")); }
-const char* XPLMGetDirectorySeparator(void) { return g_hfs && !g_nativePaths ? ":" : "/"; }
-void XPLMGetVersions(int* xp, int* sdk, XPLMHostApplicationID* h) { if (xp) *xp = 12450; if (sdk) *sdk = 420; if (h) *h = 1; }
+void XPLMGetPrefsPath(char* o) { xt(__func__);  std::strcpy(o, g_hfs && !g_nativePaths ? hfsOf(hpath("X-Plane.prf")).c_str() : hpath("X-Plane.prf")); }
+const char* XPLMGetDirectorySeparator(void) { xt(__func__);  return g_hfs && !g_nativePaths ? ":" : "/"; }
+void XPLMGetVersions(int* xp, int* sdk, XPLMHostApplicationID* h) { xt(__func__);  if (xp) *xp = 12450; if (sdk) *sdk = 420; if (h) *h = 1; }
 // FlyWithLua's Scripts folder, for the X-ProTurb check (a test fills it)
 std::vector<std::string> g_luaScripts;
 static std::vector<std::string> g_pyPlugins;   // what is in Resources/plugins/PythonPlugins
-int XPLMGetDirectoryContents(const char* dir, int first, char* names, int bufSize, char** idx, int idxCount, int* total, int* got) {
+int XPLMGetDirectoryContents(const char* dir, int first, char* names, int bufSize, char** idx, int idxCount, int* total, int* got) { xt(__func__); 
     std::vector<std::string> files;
     const std::string d = dir ? dir : "";
     if (d.size() >= 18 && d.compare(d.size() - 18, 18, "FlyWithLua/Scripts") == 0) files = g_luaScripts;
@@ -165,11 +167,11 @@ int XPLMGetDirectoryContents(const char* dir, int first, char* names, int bufSiz
 char* XPLMExtractFileAndPath(char* p) { char* s = std::strrchr(p, g_hfs && !g_nativePaths ? ':' : '/'); if (s) *s = 0; return p; }
 static std::string g_navId;
 static bool (*g_fuzzNav)(const std::string&, char*, float*, float*) = nullptr;   // HARNESS_SCENARIOS: which made-up airports X-Plane knows
-XPLMNavRef XPLMFindNavAid(const char*, const char* id, float*, float*, int*, XPLMNavType) {
+XPLMNavRef XPLMFindNavAid(const char*, const char* id, float*, float*, int*, XPLMNavType) { xt(__func__); 
     g_navId = id;
     return g_navId == "KFAKE" ? XPLM_NAV_NOT_FOUND : 7; // the sim's airport database does not know KFAKE
 }
-void XPLMGetNavAidInfo(XPLMNavRef, XPLMNavType*, float* la, float* lo, float*, int*, float*, char* id, char*, char*) {
+void XPLMGetNavAidInfo(XPLMNavRef, XPLMNavType*, float* la, float* lo, float*, int*, float*, char* id, char*, char*) { xt(__func__); 
     static const struct { const char* id; float la, lo; } db[] = {{"KICT", 37.65f, -97.43f}, {"KEWK", 38.06f, -97.28f}, {"KSLN", 38.79f, -97.65f}};
     if (g_fuzzNav && g_fuzzNav(g_navId, id, la, lo)) return;
     for (auto& e : db) if (g_navId == e.id) { std::strcpy(id, e.id); *la = e.la; *lo = e.lo; return; }
@@ -180,7 +182,7 @@ static XPLMWeatherInfo_t g_lastSentInfo;
 // HARNESS_VISCAL (5.1.10): for g_visNotIn seconds after the first read X-Plane shows itself before WXPlane's weather is in (its own 40 sm,
 // no cloud), then exactly what was sent
 static int g_visNotIn = -1, g_visReads = 0;
-int XPLMGetWeatherAtLocation(double, double, double, XPLMWeatherInfo_t* o) {
+int XPLMGetWeatherAtLocation(double, double, double, XPLMWeatherInfo_t* o) { xt(__func__); 
     if (g_visNotIn >= 0) {
         static std::chrono::steady_clock::time_point first;
         if (g_visReads++ == 0) first = std::chrono::steady_clock::now();
@@ -196,9 +198,9 @@ static std::map<std::string, Call> g_active, g_batchSet;
 static std::string recKey(double la, double lo) { char b[64]; std::snprintf(b, sizeof b, "%.5f,%.5f", la, lo); return b; }
 static size_t g_batchStart = 0, g_maxBatch = 0;
 static bool g_sawImmediate = false, g_sawFullWipe = false;
-void XPLMBeginWeatherUpdate(void) { ++g_begin; g_batchStart = g_calls.size(); g_batchSet.clear(); }
+void XPLMBeginWeatherUpdate(void) { xt(__func__);  ++g_begin; g_batchStart = g_calls.size(); g_batchSet.clear(); }
 static void auditBatch();
-void XPLMEndWeatherUpdate(int incr, int imm) { ++g_end; g_lastIncr = incr; g_lastImm = imm; g_maxBatch = std::max(g_maxBatch, g_calls.size() - g_batchStart); if (imm && incr) g_sawImmediate = true; if (!incr) { g_sawFullWipe = true; g_active = g_batchSet; } auditBatch(); }
+void XPLMEndWeatherUpdate(int incr, int imm) { xt(__func__);  ++g_end; g_lastIncr = incr; g_lastImm = imm; g_maxBatch = std::max(g_maxBatch, g_calls.size() - g_batchStart); if (imm && incr) g_sawImmediate = true; if (!incr) { g_sawFullWipe = true; g_active = g_batchSet; } auditBatch(); }
 static int g_erases = 0;
 
 // 5.1.9: on the ground at an airport, the altimeter setting that makes the altimeter read the field elevation, from the record X-Plane holds
@@ -227,8 +229,8 @@ static void checkGroundAltimeters(const char* tag, std::initializer_list<FieldQ>
         CHECK(std::fabs(need - fq.qnh) < 0.5);
     }
 }
-void XPLMEraseWeatherAtLocation(double la, double lo) { ++g_erases; g_active.erase(recKey(la, lo)); }
-void XPLMEraseWeatherAtAirport(const char*) { ++g_erases; }
+void XPLMEraseWeatherAtLocation(double la, double lo) { xt(__func__);  ++g_erases; g_active.erase(recKey(la, lo)); }
+void XPLMEraseWeatherAtAirport(const char*) { xt(__func__);  ++g_erases; }
 static void slowSet() {   // HARNESS_SLOW_SET=1: each record costs 0.2 ms, like X-Plane on 2026-11-06 (61 ms for 316)
     static const bool slow = std::getenv("HARNESS_SLOW_SET") != nullptr;
     if (!slow) return;
@@ -260,11 +262,11 @@ static void auditBatch() {
             if (d < 0.05) ++g_auditClose;
         }
 }
-static struct AuditReport { ~AuditReport() { if (g_offThreadXplm) { std::printf("[audit] X-Plane called from another thread %d time(s)\n", g_offThreadXplm); std::fflush(stdout); } if (g_auditMaxActive || g_auditBad) std::printf("[audit] records: at most %zu location records at once, closest pair %.3f nm, %d pair(s) under 0.05 nm, %d bad record(s)%s%s\n",
+static struct AuditReport { ~AuditReport() { if (g_offThreadXplm) { std::printf("[audit] X-Plane called from another thread %d time(s)\n", g_offThreadXplm.load()); std::fflush(stdout); std::_Exit(1); } if (g_auditMaxActive || g_auditBad) std::printf("[audit] records: at most %zu location records at once, closest pair %.3f nm, %d pair(s) under 0.05 nm, %d bad record(s)%s%s\n",
     g_auditMaxActive, g_auditMinNm, g_auditClose, g_auditBad, g_auditFirst.empty() ? "" : " - first: ", g_auditFirst.c_str()); } } g_auditReport;
-void XPLMSetWeatherAtLocation(double la, double lo, double el, XPLMWeatherInfo_t* i) { auditInfo("loc", la, lo, *i); slowSet(); g_calls.push_back({"loc", false, *i, la, lo, el}); g_active[recKey(la, lo)] = g_calls.back(); g_batchSet[recKey(la, lo)] = g_calls.back(); }
+void XPLMSetWeatherAtLocation(double la, double lo, double el, XPLMWeatherInfo_t* i) { xt(__func__);  auditInfo("loc", la, lo, *i); slowSet(); g_calls.push_back({"loc", false, *i, la, lo, el}); g_active[recKey(la, lo)] = g_calls.back(); g_batchSet[recKey(la, lo)] = g_calls.back(); }
 static std::map<std::string, Call> g_airportRecs;   // the airport records X-Plane holds
-void XPLMSetWeatherAtAirport(const char* id, XPLMWeatherInfo_t* i) { auditInfo(id, 0, 0, *i); slowSet(); if (std::strcmp(id, "KICT") == 0) { g_lastSentVis = i->visibility; g_lastSentInfo = *i; } g_calls.push_back({id, true, *i, 0, 0, 0}); g_airportRecs[id] = g_calls.back(); }
+void XPLMSetWeatherAtAirport(const char* id, XPLMWeatherInfo_t* i) { xt(__func__);  auditInfo(id, 0, 0, *i); slowSet(); if (std::strcmp(id, "KICT") == 0) { g_lastSentVis = i->visibility; g_lastSentInfo = *i; } g_calls.push_back({id, true, *i, 0, 0, 0}); g_airportRecs[id] = g_calls.back(); }
 
 
 // ---------------- mock window / drawing ----------------
@@ -273,19 +275,19 @@ static XPLMHandleMouseWheel_f g_wheelCb = nullptr;
 static XPLMHandleMouseClick_f g_mouseCb = nullptr;
 static bool g_winVisible = false, g_winDestroyed = false;
 static std::string g_drawn;
-XPLMWindowID XPLMCreateWindowEx(XPLMCreateWindow_t* p) { g_drawCb = p->drawWindowFunc; g_wheelCb = p->handleMouseWheelFunc; g_mouseCb = p->handleMouseClickFunc; g_winVisible = p->visible; return (void*)99; }
-void XPLMDestroyWindow(XPLMWindowID) { g_winDestroyed = true; }
-void XPLMGetScreenBoundsGlobal(int* l, int* t, int* r, int* b) { *l = 0; *t = 1080; *r = 1920; *b = 0; }
-void XPLMGetWindowGeometry(XPLMWindowID, int* l, int* t, int* r, int* b) { *l = 100; *t = 900; *r = 960; *b = 300; }
-void XPLMSetWindowIsVisible(XPLMWindowID, int v) { g_winVisible = v; }
-int XPLMGetWindowIsVisible(XPLMWindowID) { return g_winVisible; }
-void XPLMSetWindowTitle(XPLMWindowID, const char*) {}
-void XPLMSetWindowResizingLimits(XPLMWindowID, int, int, int, int) {}
-void XPLMBringWindowToFront(XPLMWindowID) {}
-void XPLMDrawString(float*, int, int, char* s, int*, XPLMFontID) { g_drawn += s; g_drawn += "\n"; }
-float XPLMMeasureString(XPLMFontID, const char*, int n) { return 6.0f * n; }
-void XPLMGetFontDimensions(XPLMFontID, int* w, int* h, int* d) { if (w) *w = 6; if (h) *h = 10; if (d) *d = 0; }
-void XPLMDrawTranslucentDarkBox(int, int, int, int) {}
+XPLMWindowID XPLMCreateWindowEx(XPLMCreateWindow_t* p) { xt(__func__);  g_drawCb = p->drawWindowFunc; g_wheelCb = p->handleMouseWheelFunc; g_mouseCb = p->handleMouseClickFunc; g_winVisible = p->visible; return (void*)99; }
+void XPLMDestroyWindow(XPLMWindowID) { xt(__func__);  g_winDestroyed = true; }
+void XPLMGetScreenBoundsGlobal(int* l, int* t, int* r, int* b) { xt(__func__);  *l = 0; *t = 1080; *r = 1920; *b = 0; }
+void XPLMGetWindowGeometry(XPLMWindowID, int* l, int* t, int* r, int* b) { xt(__func__);  *l = 100; *t = 900; *r = 960; *b = 300; }
+void XPLMSetWindowIsVisible(XPLMWindowID, int v) { xt(__func__);  g_winVisible = v; }
+int XPLMGetWindowIsVisible(XPLMWindowID) { xt(__func__);  return g_winVisible; }
+void XPLMSetWindowTitle(XPLMWindowID, const char*) { xt(__func__); }
+void XPLMSetWindowResizingLimits(XPLMWindowID, int, int, int, int) { xt(__func__); }
+void XPLMBringWindowToFront(XPLMWindowID) { xt(__func__); }
+void XPLMDrawString(float*, int, int, char* s, int*, XPLMFontID) { xt(__func__);  g_drawn += s; g_drawn += "\n"; }
+float XPLMMeasureString(XPLMFontID, const char*, int n) { xt(__func__);  return 6.0f * n; }
+void XPLMGetFontDimensions(XPLMFontID, int* w, int* h, int* d) { xt(__func__);  if (w) *w = 6; if (h) *h = 10; if (d) *d = 0; }
+void XPLMDrawTranslucentDarkBox(int, int, int, int) { xt(__func__); }
 
 // ---------------- mock map ----------------
 static XPLMMapLabelDrawingCallback_f g_mapLabelCb = nullptr;
@@ -295,29 +297,29 @@ static XPLMMapCreatedCallback_f g_mapHook = nullptr;
 static int g_loadingFlag = 1;
 static int g_realWx = 0, g_realWxSets = 0;
 static int g_xpWxSource = 0;   // sim/weather/region/weather_source (1 = X-Plane's real weather)
-int XPLMGetDatai(XPLMDataRef r) { return r == (void*)81 ? g_xpChangeMode : r == (void*)80 ? g_xpWxSource : r == (void*)77 ? g_realWx : g_loadingFlag; }
-XPLMDataTypeID XPLMGetDataRefTypes(XPLMDataRef r) { return r == (void*)77 ? xplmType_Int : xplmType_Int | xplmType_Float | xplmType_Double; }
+int XPLMGetDatai(XPLMDataRef r) { xt(__func__);  return r == (void*)81 ? g_xpChangeMode : r == (void*)80 ? g_xpWxSource : r == (void*)77 ? g_realWx : g_loadingFlag; }
+XPLMDataTypeID XPLMGetDataRefTypes(XPLMDataRef r) { xt(__func__);  return r == (void*)77 ? xplmType_Int : xplmType_Int | xplmType_Float | xplmType_Double; }
 static int g_slpWritable = 1;   // HARNESS_EDGES: X-Plane's base sea-level pressure read-only
-int XPLMCanWriteDataRef(XPLMDataRef r) { return r == (void*)86 ? g_slpWritable : 1; }
-void XPLMSetDataf(XPLMDataRef r, float v) { if (r == (void*)89) { g_snowNowX = v; ++g_snowSets; } if (r == (void*)90) { g_frictionX = v; if (v >= 7) ++g_frozenSets; } if (r == (void*)82) g_xpVariability = v; if (r == (void*)84) g_baseRain = v; if (r == (void*)85) g_baseVis = v; if (r == (void*)86) g_baseSlp = v; if (r == (void*)87) g_ambStrength = v; if (r == (void*)88) g_ambMinimum = v; }
-void XPLMSetDatad(XPLMDataRef, double) {}
-int XPLMGetDatavi(XPLMDataRef, int* v, int, int n) { for (int i = 0; i < n; ++i) v[i] = 0; return n; }
-int XPLMCountDataRefs(void) { return 2; }
-void XPLMGetDataRefsByIndex(int, int count, XPLMDataRef* out) { for (int i = 0; i < count; ++i) out[i] = (void*)(intptr_t)(9100 + i); }
-void XPLMGetDataRefInfo(XPLMDataRef r, XPLMDataRefInfo_t* o) { o->name = r == (void*)(intptr_t)9100 ? "sim/weather/region/runway_friction" : "sim/private/stuff/other"; o->type = 1; o->writable = 1; }
+int XPLMCanWriteDataRef(XPLMDataRef r) { xt(__func__);  return r == (void*)86 ? g_slpWritable : 1; }
+void XPLMSetDataf(XPLMDataRef r, float v) { xt(__func__);  if (r == (void*)89) { g_snowNowX = v; ++g_snowSets; } if (r == (void*)90) { g_frictionX = v; if (v >= 7) ++g_frozenSets; } if (r == (void*)82) g_xpVariability = v; if (r == (void*)84) g_baseRain = v; if (r == (void*)85) g_baseVis = v; if (r == (void*)86) g_baseSlp = v; if (r == (void*)87) g_ambStrength = v; if (r == (void*)88) g_ambMinimum = v; }
+void XPLMSetDatad(XPLMDataRef, double) { xt(__func__); }
+int XPLMGetDatavi(XPLMDataRef, int* v, int, int n) { xt(__func__);  for (int i = 0; i < n; ++i) v[i] = 0; return n; }
+int XPLMCountDataRefs(void) { xt(__func__);  return 2; }
+void XPLMGetDataRefsByIndex(int, int count, XPLMDataRef* out) { xt(__func__);  for (int i = 0; i < count; ++i) out[i] = (void*)(intptr_t)(9100 + i); }
+void XPLMGetDataRefInfo(XPLMDataRef r, XPLMDataRefInfo_t* o) { xt(__func__);  o->name = r == (void*)(intptr_t)9100 ? "sim/weather/region/runway_friction" : "sim/private/stuff/other"; o->type = 1; o->writable = 1; }
 float g_stubMagVar = -7.0f;   // west variation, X-Plane-style sign assumed
-float XPLMGetMagneticVariation(double, double) { return g_stubMagVar; }
-float XPLMDegTrueToDegMagnetic(float h) { return std::fmod(h - g_stubMagVar + 360.0f, 360.0f); }
-float XPLMDegMagneticToDegTrue(float h) { return std::fmod(h + g_stubMagVar + 360.0f, 360.0f); }
-void XPLMSetDatavf(XPLMDataRef r, float* v, int off, int n) { if (r == (void*)83) { for (int i = 0; i < n && off + i < 3; ++i) g_baseCov[off + i] = v[i]; } if (r == (void*)79) { for (int i = 0; i < n && off + i < 13; ++i) g_turbArr[off + i] = v[i]; ++g_turbWrites; } }
-void XPLMSetDatai(XPLMDataRef r, int v) { if (r == (void*)81) g_xpChangeMode = v; if (r == (void*)77) { g_realWx = v; ++g_realWxSets; } }
-XPLMMapLayerID XPLMCreateMapLayer(XPLMCreateMapLayer_t* p) { g_mapLabelCb = p->labelCallback; return (void*)77; }
-int XPLMDestroyMapLayer(XPLMMapLayerID) { g_mapDestroyed = true; return 1; }
-void XPLMRegisterMapCreationHook(XPLMMapCreatedCallback_f f, void*) { g_mapHook = f; }
-int XPLMMapExists(const char*) { return 1; }
-void XPLMSetGraphicsState(int, int, int, int, int, int, int) {}
-void XPLMDrawMapLabel(XPLMMapLayerID, const char* t, float, float, XPLMMapOrientation, float) { g_mapLabels.push_back(t); }
-void XPLMMapProject(XPLMMapProjectionID, double la, double lo, float* x, float* y) { *x = (float)lo; *y = (float)la; }
+float XPLMGetMagneticVariation(double, double) { xt(__func__);  return g_stubMagVar; }
+float XPLMDegTrueToDegMagnetic(float h) { xt(__func__);  return std::fmod(h - g_stubMagVar + 360.0f, 360.0f); }
+float XPLMDegMagneticToDegTrue(float h) { xt(__func__);  return std::fmod(h + g_stubMagVar + 360.0f, 360.0f); }
+void XPLMSetDatavf(XPLMDataRef r, float* v, int off, int n) { xt(__func__);  if (r == (void*)83) { for (int i = 0; i < n && off + i < 3; ++i) g_baseCov[off + i] = v[i]; } if (r == (void*)79) { for (int i = 0; i < n && off + i < 13; ++i) g_turbArr[off + i] = v[i]; ++g_turbWrites; } }
+void XPLMSetDatai(XPLMDataRef r, int v) { xt(__func__);  if (r == (void*)81) g_xpChangeMode = v; if (r == (void*)77) { g_realWx = v; ++g_realWxSets; } }
+XPLMMapLayerID XPLMCreateMapLayer(XPLMCreateMapLayer_t* p) { xt(__func__);  g_mapLabelCb = p->labelCallback; return (void*)77; }
+int XPLMDestroyMapLayer(XPLMMapLayerID) { xt(__func__);  g_mapDestroyed = true; return 1; }
+void XPLMRegisterMapCreationHook(XPLMMapCreatedCallback_f f, void*) { xt(__func__);  g_mapHook = f; }
+int XPLMMapExists(const char*) { xt(__func__);  return 1; }
+void XPLMSetGraphicsState(int, int, int, int, int, int, int) { xt(__func__); }
+void XPLMDrawMapLabel(XPLMMapLayerID, const char* t, float, float, XPLMMapOrientation, float) { xt(__func__);  g_mapLabels.push_back(t); }
+void XPLMMapProject(XPLMMapProjectionID, double la, double lo, float* x, float* y) { xt(__func__);  *x = (float)lo; *y = (float)la; }
 
 // ---------------- mock libcurl ----------------
 struct Easy { long status = 200; std::string url, range; size_t (*wf)(char*, size_t, size_t, void*) = nullptr; void* wd = nullptr; };

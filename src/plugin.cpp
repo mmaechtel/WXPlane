@@ -184,14 +184,9 @@ void flushLogQueue() {
     { std::lock_guard<std::mutex> l(g_logQMx); q.swap(g_logQ); }
     for (const auto& line : q) XPLMDebugString(line.c_str());
 }
-void logf(const char* fmt, ...) {
-    char buf[512];
-    va_list ap;
-    va_start(ap, fmt);
-    std::vsnprintf(buf, sizeof buf, fmt, ap);
-    va_end(ap);
-    if (!g_cfg.detailedLog && logIsDetail(buf)) return;
-    std::string line = std::string("[WXPlane] ") + buf + "\n";
+// One finished line to X-Plane's log: at once on the main thread, from any other thread by way of the queue. Everything WXPlane logs from
+// this file goes through here (5.1.15: the turbulence's and the windshear's lines too).
+void xpLog(std::string line) {
     if (std::this_thread::get_id() != g_mainThread) {
         std::lock_guard<std::mutex> l(g_logQMx);
         if (g_logQ.size() < 200) g_logQ.push_back(std::move(line));
@@ -199,6 +194,15 @@ void logf(const char* fmt, ...) {
     }
     flushLogQueue();   // anything a worker logged first stays in order
     XPLMDebugString(line.c_str());
+}
+void logf(const char* fmt, ...) {
+    char buf[512];
+    va_list ap;
+    va_start(ap, fmt);
+    std::vsnprintf(buf, sizeof buf, fmt, ap);
+    va_end(ap);
+    if (!g_cfg.detailedLog && logIsDetail(buf)) return;
+    xpLog(std::string("[WXPlane] ") + buf + "\n");
 }
 
 // X-Plane's real-weather folder (Output/real weather), where X-Plane keeps its METAR files: next to Output/preferences
@@ -1382,7 +1386,7 @@ struct UiTurbState {
 void turbLog(const char* fmt, ...) {
     char buf[900]; va_list ap; va_start(ap, fmt); std::vsnprintf(buf, sizeof buf, fmt, ap); va_end(ap);
     if (!g_cfg.detailedLog && !logIsProblem(buf)) return;   // the turbulence's own lines are all detail
-    XPLMDebugString((std::string("[WXPlane Turbulence] ") + buf + "\n").c_str());
+    xpLog(std::string("[WXPlane Turbulence] ") + buf + "\n");
 }
 
 std::string utcHM(std::time_t t) {
@@ -1950,7 +1954,11 @@ void snowRelease(const char* why, bool putBack) {
     if (putBack && g_drSnow) XPLMSetDataf(g_drSnow, g_snowOrig);
     logf("ground snow: %s - %s", why, putBack ? "X-Plane's own snow cover put back" : "left as X-Plane has it");
 }
+std::thread g_earlyTh;                  // the runway check's quick look at the reports (dryRunwayTick)
+std::atomic<bool> g_earlyCancel{false};
 void snowStop() {
+    g_earlyCancel = true;
+    if (g_earlyTh.joinable()) g_earlyTh.join();
     g_snowCancel = true;
     if (g_snowTh.joinable()) g_snowTh.join();
     g_snowBusy = false;
@@ -2121,15 +2129,18 @@ void dryRunwayTick() {
             const std::string url = wx::awcMetarUrl(lat, lon, 15.0, true);
             int gen;
             { std::lock_guard<std::mutex> l(earlyMx); gen = earlyGen; }
-            std::thread([url, gen] {
+            // (5.1.15: joined when WXPlane is switched off; it ran on its own, and X-Plane could unload WXPlane under it on quitting)
+            if (g_earlyTh.joinable()) { g_earlyCancel = true; g_earlyTh.join(); }
+            g_earlyCancel = false;
+            g_earlyTh = std::thread([url, gen] {
                 std::string body, err; long st = 0;
                 std::vector<wx::Station> v;
-                if (wx::httpGet(url, body, st, err, 12)) v = wx::parseAwcMetarJson(body);
+                if (wx::httpGetCancellable(url, "", body, st, err, 12, 4 * 1024 * 1024, &g_earlyCancel) && st == 200) v = wx::parseAwcMetarJson(body);
                 std::lock_guard<std::mutex> l(earlyMx);
                 if (gen != earlyGen) return;   // a new load happened meanwhile: this answer is for the old place
                 early = std::move(v);
                 earlyDone = true;
-            }).detach();
+            });
         }
         std::lock_guard<std::mutex> l(earlyMx);
         if (!earlyDone) return;
@@ -2240,7 +2251,7 @@ void wsLog(const char* fmt, ...) {
     std::vsnprintf(buf, sizeof buf, fmt, ap);
     va_end(ap);
     if (!g_cfg.detailedLog && !logIsProblem(buf)) return;   // the windshear's own lines are all detail
-    XPLMDebugString((std::string("[WXPlane Windshear] ") + buf + "\n").c_str());
+    xpLog(std::string("[WXPlane Windshear] ") + buf + "\n");
 }
 
 void windshearForget() { g_wsSent.clear(); g_ws.clear(); }
