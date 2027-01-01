@@ -149,6 +149,7 @@ struct Config {
     bool firstLoadImmediate = true;  // the start-up updates (stations, then radar storms) skip X-Plane's slow fade-in, so the clouds do not dissolve in patches
     int keptAirportsMax = 200;    // airports left in place behind the aircraft before one replacing clean-up update
     double applyFrameMs = 6.0;    // in flight, records are handed over at most this long per tick (0 = all in one update)
+    bool weatherBatch = false;    // true: records are set inside XPLMBeginWeatherUpdate/XPLMEndWeatherUpdate; false: with no batch open (X-Plane 12.4.5's end-of-callback check, see wxBegin in plugin.cpp)
     int applyPerTick = 500;       // most records handed to X-Plane in one update; every update makes the sim rebuild, so fewer is better
     int startupDelayS = 0;        // wait this long after the plugin loads before the first download
     bool fillGaps = true;            // fill the gaps between station circles so every point takes the nearest station's weather

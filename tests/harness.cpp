@@ -71,7 +71,21 @@ void XPLMCheckMenuItem(XPLMMenuID, int, XPLMMenuCheck) { xt(__func__); }
 void XPLMEnableMenuItem(XPLMMenuID, int, int) { xt(__func__); }
 // The plugin's main loop, and the frame-time recorder's: the harness calls one through g_cb, which runs both (a "frame" per call)
 XPLMFlightLoop_f g_mainCb = nullptr, g_frameCb = nullptr;
-float bothLoops(float a, float b, int c, void* r) { if (g_frameCb) g_frameCb(a, b, c, r); return g_mainCb ? g_mainCb(a, b, c, r) : 0.0f; }
+// g_maxBatch: the most records handed to X-Plane in one call of the main loop (with weather_batch = 1 that is one Begin/End batch).
+// g_setsInBatch: records set or erased while a batch was open; weather_batch = 0 (the default) must keep that at 0, see wxBegin in plugin.cpp.
+static size_t g_maxBatch = 0, g_setsInBatch = 0;
+static bool g_batchOpen = false;
+static void loopBegins();   // the records of one call of the loop are audited together (they are no longer one batch)
+static void auditBatch();
+float bothLoops(float a, float b, int c, void* r) {
+    if (g_frameCb) g_frameCb(a, b, c, r);
+    const size_t before = g_calls.size();
+    loopBegins();
+    const float next = g_mainCb ? g_mainCb(a, b, c, r) : 0.0f;
+    g_maxBatch = std::max(g_maxBatch, g_calls.size() - before);
+    if (g_calls.size() != before) auditBatch();
+    return next;
+}
 XPLMFlightLoopID XPLMCreateFlightLoop(XPLMCreateFlightLoop_t* p) { xt(__func__); 
     if (p->phase == xplm_FlightLoop_Phase_AfterFlightModel) { g_frameCb = p->callbackFunc; return (void*)4; }
     g_mainCb = p->callbackFunc; g_cb = bothLoops; return (void*)3;
@@ -194,13 +208,12 @@ int XPLMGetWeatherAtLocation(double, double, double, XPLMWeatherInfo_t* o) { xt(
 }
 // The records X-Plane holds now (location records only), as a full update replaces them and erases remove them: HARNESS_APPROACH reads the
 // pressure at the aircraft from them the way X-Plane blends them, with its base weather showing through where they cover less than all
-static std::map<std::string, Call> g_active, g_batchSet;
+static std::map<std::string, Call> g_active, g_batchSet, g_inBatch;   // g_inBatch: the records set inside the batch that is open
 static std::string recKey(double la, double lo) { char b[64]; std::snprintf(b, sizeof b, "%.5f,%.5f", la, lo); return b; }
-static size_t g_batchStart = 0, g_maxBatch = 0;
 static bool g_sawImmediate = false, g_sawFullWipe = false;
-void XPLMBeginWeatherUpdate(void) { xt(__func__);  ++g_begin; g_batchStart = g_calls.size(); g_batchSet.clear(); }
-static void auditBatch();
-void XPLMEndWeatherUpdate(int incr, int imm) { xt(__func__);  ++g_end; g_lastIncr = incr; g_lastImm = imm; g_maxBatch = std::max(g_maxBatch, g_calls.size() - g_batchStart); if (imm && incr) g_sawImmediate = true; if (!incr) { g_sawFullWipe = true; g_active = g_batchSet; } auditBatch(); }
+void XPLMBeginWeatherUpdate(void) { xt(__func__);  ++g_begin; g_batchOpen = true; g_inBatch.clear(); }
+static void loopBegins() { g_batchSet.clear(); }
+void XPLMEndWeatherUpdate(int incr, int imm) { xt(__func__);  ++g_end; g_batchOpen = false; g_lastIncr = incr; g_lastImm = imm; if (imm && incr) g_sawImmediate = true; if (!incr) { g_sawFullWipe = true; g_active = g_inBatch; } }
 static int g_erases = 0;
 
 // 5.1.9: on the ground at an airport, the altimeter setting that makes the altimeter read the field elevation, from the record X-Plane holds
@@ -229,8 +242,8 @@ static void checkGroundAltimeters(const char* tag, std::initializer_list<FieldQ>
         CHECK(std::fabs(need - fq.qnh) < 0.5);
     }
 }
-void XPLMEraseWeatherAtLocation(double la, double lo) { xt(__func__);  ++g_erases; g_active.erase(recKey(la, lo)); }
-void XPLMEraseWeatherAtAirport(const char*) { xt(__func__);  ++g_erases; }
+void XPLMEraseWeatherAtLocation(double la, double lo) { xt(__func__);  ++g_erases; if (g_batchOpen) ++g_setsInBatch; g_active.erase(recKey(la, lo)); g_inBatch.erase(recKey(la, lo)); }
+void XPLMEraseWeatherAtAirport(const char*) { xt(__func__);  ++g_erases; if (g_batchOpen) ++g_setsInBatch; }
 static void slowSet() {   // HARNESS_SLOW_SET=1: each record costs 0.2 ms, like X-Plane on 2026-11-06 (61 ms for 316)
     static const bool slow = std::getenv("HARNESS_SLOW_SET") != nullptr;
     if (!slow) return;
@@ -264,9 +277,9 @@ static void auditBatch() {
 }
 static struct AuditReport { ~AuditReport() { if (g_offThreadXplm) { std::printf("[audit] X-Plane called from another thread %d time(s)\n", g_offThreadXplm.load()); std::fflush(stdout); std::_Exit(1); } if (g_auditMaxActive || g_auditBad) std::printf("[audit] records: at most %zu location records at once, closest pair %.3f nm, %d pair(s) under 0.05 nm, %d bad record(s)%s%s\n",
     g_auditMaxActive, g_auditMinNm, g_auditClose, g_auditBad, g_auditFirst.empty() ? "" : " - first: ", g_auditFirst.c_str()); } } g_auditReport;
-void XPLMSetWeatherAtLocation(double la, double lo, double el, XPLMWeatherInfo_t* i) { xt(__func__);  auditInfo("loc", la, lo, *i); slowSet(); g_calls.push_back({"loc", false, *i, la, lo, el}); g_active[recKey(la, lo)] = g_calls.back(); g_batchSet[recKey(la, lo)] = g_calls.back(); }
+void XPLMSetWeatherAtLocation(double la, double lo, double el, XPLMWeatherInfo_t* i) { xt(__func__);  auditInfo("loc", la, lo, *i); slowSet(); if (g_batchOpen) ++g_setsInBatch; g_calls.push_back({"loc", false, *i, la, lo, el}); g_active[recKey(la, lo)] = g_calls.back(); g_batchSet[recKey(la, lo)] = g_calls.back(); if (g_batchOpen) g_inBatch[recKey(la, lo)] = g_calls.back(); }
 static std::map<std::string, Call> g_airportRecs;   // the airport records X-Plane holds
-void XPLMSetWeatherAtAirport(const char* id, XPLMWeatherInfo_t* i) { xt(__func__);  auditInfo(id, 0, 0, *i); slowSet(); if (std::strcmp(id, "KICT") == 0) { g_lastSentVis = i->visibility; g_lastSentInfo = *i; } g_calls.push_back({id, true, *i, 0, 0, 0}); g_airportRecs[id] = g_calls.back(); }
+void XPLMSetWeatherAtAirport(const char* id, XPLMWeatherInfo_t* i) { xt(__func__);  auditInfo(id, 0, 0, *i); slowSet(); if (g_batchOpen) ++g_setsInBatch; if (std::strcmp(id, "KICT") == 0) { g_lastSentVis = i->visibility; g_lastSentInfo = *i; } g_calls.push_back({id, true, *i, 0, 0, 0}); g_airportRecs[id] = g_calls.back(); }
 
 
 // ---------------- mock window / drawing ----------------
@@ -904,7 +917,8 @@ static int runOneShot() {
     std::printf("oneshot: %zu records in %d weather update(s), largest %zu\n", g_calls.size(), g_end, g_maxBatch);
     CHECK(g_calls.size() >= 3);
     CHECK(g_end == 1 && g_begin == 1);               // one Begin/End pair for the whole first load
-    CHECK(g_maxBatch == g_calls.size());
+    CHECK(g_maxBatch == g_calls.size());             // all of it in one call of the loop
+    CHECK(g_setsInBatch == 0);                       // and no batch open while the records were set (X-Plane 12.4.5, see wxBegin)
     CHECK(g_lastSentVis > 390 && g_lastSentVis < 415);   // default vis_scale 1: KICT reports 402 m and exactly that is sent
     CHECK(g_lastIncr == 1 && g_lastImm == 1);   // the start-up update skips X-Plane's slow fade-in
     if (!realWx) CHECK(g_regenCalls == 1 && g_logAll.find("cleared X-Plane's previous weather") != std::string::npos);   // X-Plane's old weather is regenerated away first
@@ -2912,6 +2926,7 @@ int main() {
     g_sawImmediate = false;                                   // (the start-up and manual refreshes above are immediate by design)
     std::printf("  largest batch handed to X-Plane in one update: %zu records\n", g_maxBatch);
     CHECK(g_maxBatch <= 4);                                   // never a burst
+    CHECK(g_setsInBatch == 0);                                // never a record set with a batch open
     CHECK(!g_sawImmediate);                                   // never forced an immediate rebuild
     {   // realistic windshear: on by default (it starts with the weather), the menu turns it off and on again
         for (int i = 0; i < 5; ++i) g_cb(1, 1, 88990 + i, nullptr);

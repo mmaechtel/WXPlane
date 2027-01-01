@@ -1348,6 +1348,25 @@ bool recSane(const Rec& r, const XPLMWeatherInfo_t& w, std::string& why) {
     if (why.empty() && !(w.radius_nm > 0.0f)) why = "radius not above 0";
     return why.empty();
 }
+// X-Plane 12.4.5 checks at the end of EVERY plugin callback, on every thread, whether a weather batch is open and its owner is
+// on that thread's callback stack. When an SDK call ends on another thread while ours is open, the check calls X-Plane's own
+// Begin/End hooks to clean up - and those hooks end in the same check, so it calls itself until we reach XPLMEndWeatherUpdate on
+// the main thread. Every level then applies an empty, non-incremental, immediate update: all our records are wiped, Log.txt takes
+// tens of thousands of "XPLMBeginWeatherUpdate() called without matching XPLMEndWeatherUpdate()" lines and the sim stands still
+// for 12-17 s (logs 2026-11-24 to 2027-01-01, nine times in 168 updates). XPLMSetWeatherAt*/XPLMEraseWeatherAt* outside a batch
+// go straight into X-Plane's record store, the same one an incremental XPLMEndWeatherUpdate copies a batch into, and nothing is
+// recalculated until X-Plane's next regular weather step - so with weather_batch = 0 records are handed over with no batch open
+// at all. What only XPLMEndWeatherUpdate can do (wipe all our records, recalculate at once) is done with an empty Begin/End pair:
+// open for two calls instead of for milliseconds of XPLMSetWeatherAt*.
+size_t g_wxPairs = 0;     // Begin/End pairs of the update being handed over
+double g_wxOpenMs = 0;    // time a batch was open in it (the window the check above can hit)
+Clock::time_point g_wxOpenAt{};
+void wxBegin() { g_wxOpenAt = Clock::now(); XPLMBeginWeatherUpdate(); }
+void wxEnd(int incremental, int immediately) {
+    XPLMEndWeatherUpdate(incremental, immediately);
+    const double ms = std::chrono::duration<double, std::milli>(Clock::now() - g_wxOpenAt).count();
+    ++g_wxPairs; g_wxOpenMs += ms;
+}
 size_t g_insaneRecs = 0;
 size_t g_movedRecs = 0;   // records whose key moved to a new position (their old one erased first), this session
 void sendRec(Todo& t) {
@@ -2422,9 +2441,9 @@ void windshearTick() {
         if (cmd == 1) { g_ws.setSeed((uint32_t)g_cfg.windshearSeed); wsLog("realistic windshear enabled (seed %d)", g_cfg.windshearSeed); nextEval = simT; lastRiskLine.clear(); }
         else if (cmd == -1) {
             if (!g_wsSent.empty()) {
-                XPLMBeginWeatherUpdate();
+                if (g_cfg.weatherBatch) wxBegin();
                 for (const auto& kv : g_wsSent) XPLMEraseWeatherAtLocation(kv.second.lat, kv.second.lon);
-                XPLMEndWeatherUpdate(1, 0);
+                if (g_cfg.weatherBatch) wxEnd(1, 0);
             }
             wsLog("realistic windshear disabled: %zu field(s) and %zu record(s) removed", g_ws.fields().size(), g_wsSent.size());
             windshearForget();
@@ -2496,7 +2515,7 @@ void windshearTick() {
         std::set<std::string> keep;
         int sets = 0, erases = 0;
         bool open = false;
-        auto begin = [&]() { if (!open) { XPLMBeginWeatherUpdate(); open = true; } };
+        auto begin = [&]() { if (!open) { if (g_cfg.weatherBatch) wxBegin(); open = true; } };
         for (const auto& r : inRange) {
             keep.insert(r.key);
             auto it = g_wsSent.find(r.key);
@@ -2520,7 +2539,7 @@ void windshearTick() {
             it = g_wsSent.erase(it);
         }
         if (open) {
-            XPLMEndWeatherUpdate(1 /*incremental*/, 0 /*fade in*/);
+            if (g_cfg.weatherBatch) wxEnd(1 /*incremental*/, 0 /*fade in*/);
             wsLog("records: %d sent/updated, %d removed, %zu active (state %.0f s ahead, x%.1f for X-Plane's blending)", sets, erases, g_wsSent.size(),
                   g_cfg.windshearLeadS, g_cfg.windshearGain);
         }
@@ -2821,7 +2840,9 @@ void flushPending() {
     }
     blendBegin();   // X-Plane's weather at the aircraft before this goes in
     const bool firstLoadBatch = g_pendingStartup;
-    XPLMBeginWeatherUpdate();
+    // weather_batch = 0: no batch is open while records are set (see wxBegin). A replacing update wipes our records first, in an empty pair.
+    if (g_cfg.weatherBatch) wxBegin();
+    else if (g_pendingReplace) { wxBegin(); wxEnd(0 /*wipes all our previous records*/, 0); }
     while (budget > 0 && !g_pendingGone.empty()) { eraseRec(g_pendingGone.back()); g_pendingGone.pop_back(); --budget; ++erased; }
     size_t n = std::min(budget, g_pendingTodo.size());
     // Setting the records is what costs the frame (2026-11-06: 61 ms for 316 records, 0 ms in X-Plane's end of update), so an
@@ -2839,7 +2860,8 @@ void flushPending() {
     g_pendingTodo.erase(g_pendingTodo.begin(), g_pendingTodo.begin() + (long)n);
     // A replacing update would wipe the windshear cells (it did the probe's record, log 2026-11-06 11:51): they go along with it.
     if (g_pendingReplace) windshearResend();
-    XPLMEndWeatherUpdate(g_pendingReplace ? 0 : 1 /*0: replaces all our previous records*/, (g_pendingImmediate && (g_pendingManual || (g_cfg.firstLoadImmediate && g_pendingStartup))) ? 1 : 0);
+    if (g_cfg.weatherBatch) wxEnd(g_pendingReplace ? 0 : 1 /*0: replaces all our previous records*/, immediateNow ? 1 : 0);
+    else if (immediateNow) { wxBegin(); wxEnd(1, 1); }   // nothing pending in it: only makes X-Plane recalculate at once
     if (g_pendingTodo.empty()) g_pendingReplace = false;
     if (sent || erased) { g_lastSendAt = Clock::now(); g_lastSendImmediate = immediateNow; frameCheckMark(sent + erased); blendMark(); }
     double ms = std::chrono::duration<double, std::milli>(Clock::now() - t0).count();
@@ -2850,6 +2872,9 @@ void flushPending() {
         static size_t movedLogged = 0;
         if (g_movedRecs > movedLogged) { logf("all weather records handed to X-Plane (%zu moved to a new position: the old one erased first; %zu this session)", g_movedRecs - movedLogged, g_movedRecs); movedLogged = g_movedRecs; }
         else logf("all weather records handed to X-Plane");
+        // how long a weather batch stood open for this update: the window X-Plane's end-of-callback check can hit (see wxBegin)
+        logf("weather batch: %zu Begin/End pair(s) open for %.2f ms in this update (weather_batch = %d)", g_wxPairs, g_wxOpenMs, g_cfg.weatherBatch ? 1 : 0);
+        g_wxPairs = 0; g_wxOpenMs = 0;
     }
     if (firstLoadBatch && g_pendingTodo.empty() && g_pendingGone.empty() && g_blend.haveStart) {
         std::memcpy(g_firstLoadSig, g_blend.startSig, sizeof g_firstLoadSig);   // checked 4 min from now (firstLoadCheckTick)
@@ -2892,8 +2917,8 @@ void eraseAll(bool immediately = true) {
     g_pendingTodo.clear();
     g_pendingGone.clear();
     g_heldLevel.clear();
-    XPLMBeginWeatherUpdate();
-    XPLMEndWeatherUpdate(0 /*not incremental: wipes our previous records*/, immediately ? 1 : 0);
+    wxBegin();
+    wxEnd(0 /*not incremental: wipes our previous records*/, immediately ? 1 : 0);
     g_recs.clear();
     logf("plugin weather records removed");
 }
@@ -3670,6 +3695,7 @@ void applyResult(const wx::FetchResult& res, bool fromFetch) {
         g_heldLevelAt = Clock::now() + std::chrono::seconds(g_cfg.stormLevelDelayS);
     }
     g_pendingTodo = todo;
+    g_wxPairs = 0; g_wxOpenMs = 0;   // the "weather batch" log line counts this update's pairs (one it supersedes never logged its own)
     g_pendingGone = gone;
     g_pendingImmediate = res.immediate || !g_firstApplyDone || g_startupPhase;
     g_pendingStartup = g_startupPhase;

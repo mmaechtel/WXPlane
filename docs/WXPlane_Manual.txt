@@ -335,6 +335,14 @@ SETTINGS
                                        allows X-Plane to fade new weather in
       manual_refresh_immediate  (0)    1 = Refresh applies at once, with
                                        a short pause, instead of fading in
+      weather_batch             (0)    0 = weather records are handed to
+                                       X-Plane with no batch update open
+                                       (X-Plane 12.4.5 can freeze for 12-17 s
+                                       and drop all plugin weather when an
+                                       SDK call ends on another thread while
+                                       a batch is open); 1 = inside
+                                       XPLMBeginWeatherUpdate/
+                                       XPLMEndWeatherUpdate as before
       frame_check               (1)    the frame-time recorder: after every
                                        weather change, Log.txt gets a
                                        "frame check" line (frame rate
